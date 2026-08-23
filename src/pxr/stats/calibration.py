@@ -42,6 +42,11 @@ class FoldCalibration:
         Sensitivity actually reached on validation at that threshold. It will not sit
         exactly on the target because scores are discrete; recording it keeps the gap
         visible rather than assumed away.
+    fallbacks
+        Labels whose temperature could not be fitted, and why. Those scores pass
+        through uncalibrated at ``T = 1``. Recorded per label so the notebook can
+        report which estimates rest on uncalibrated scores rather than leaving it
+        silent - an uncalibrated label is usable but the reader should know.
     """
 
     fold: int
@@ -49,6 +54,7 @@ class FoldCalibration:
     temperatures: dict[str, dict[str, float]] = field(default_factory=dict)
     thresholds: dict[str, float] = field(default_factory=dict)
     achieved_sensitivity: dict[str, float] = field(default_factory=dict)
+    fallbacks: dict[str, str] = field(default_factory=dict)
 
     def to_frame(self) -> pd.DataFrame:
         rows = []
@@ -58,6 +64,8 @@ class FoldCalibration:
                 "fold": self.fold, "arm": self.arm, "label": label,
                 "threshold": threshold,
                 "achieved_sensitivity": self.achieved_sensitivity.get(label, float("nan")),
+                "calibration_fallback": label in self.fallbacks,
+                "fallback_reason": self.fallbacks.get(label, ""),
                 **{f"T_{view}": value for view, value in temps.items()
                    if view != "__pooled__"},
             })
@@ -84,6 +92,7 @@ def fit_temperature(
     *,
     bounds: tuple[float, float] = (0.01, 100.0),
     tolerance: float = 1e-4,
+    on_failure: str = "raise",
 ) -> float:
     """Fit the single temperature minimising negative log-likelihood.
 
@@ -101,21 +110,40 @@ def fit_temperature(
         Validation probabilities and their binary outcomes. Entries where ``truth``
         is missing are dropped - an unrecorded label cannot inform calibration.
 
+    on_failure
+        ``"raise"`` refuses to return an unfittable temperature. ``"identity"``
+        returns 1.0 instead, leaving the scores untouched - appropriate where a label
+        is genuinely near-degenerate in validation and the caller records the
+        fallback. Atelectasis at CheXpert is the motivating case: the findings section
+        mentions the finding when present and rarely states its absence, leaving 29
+        negatives against 1,249 positives, where a fitted temperature would reflect
+        those 29 patients rather than the model's confidence.
+
     Raises
     ------
     CalibrationError
-        If no usable observations remain, or the outcomes are single-class. A
-        temperature fitted on one class is meaningless: likelihood is then minimised
-        by pushing confidence to the boundary.
+        Under ``on_failure="raise"``: if no usable observations remain, the outcomes
+        are single-class, the optimiser fails to converge, or the temperature lands on
+        a search bound. A temperature at a bound is not a minimum - the likelihood was
+        still improving there - so accepting it would be calibrating with a number the
+        optimiser did not stand behind.
     """
     from scipy.optimize import minimize_scalar
+
+    if on_failure not in ("raise", "identity"):
+        raise CalibrationError(f"unknown on_failure mode: {on_failure!r}")
+
+    def _fail(message: str) -> float:
+        if on_failure == "identity":
+            return 1.0
+        raise CalibrationError(message)
 
     observed = ~np.isnan(truth) & ~np.isnan(scores)
     y, p = truth[observed], scores[observed]
     if len(y) == 0:
-        raise CalibrationError("no observed validation entries to calibrate on")
+        return _fail("no observed validation entries to calibrate on")
     if len(np.unique(y)) < 2:
-        raise CalibrationError(
+        return _fail(
             "validation outcomes are single-class; a temperature fitted here would "
             "be driven to the boundary rather than reflecting confidence"
         )
@@ -124,6 +152,7 @@ def fit_temperature(
 
     def negative_log_likelihood(log_t: float) -> float:
         scaled = logits / np.exp(log_t)
+        # Computed in log-space: exponentiating first overflows for confident scores.
         return float(np.mean(np.logaddexp(0, scaled) - y * scaled))
 
     result = minimize_scalar(
@@ -133,16 +162,18 @@ def fit_temperature(
         options={"xatol": tolerance},
     )
     if not result.success:
-        raise CalibrationError(
+        return _fail(
             f"temperature optimisation did not converge: {result.message}. Accepting "
             "the value would mean calibrating with a number the optimiser did not "
             "stand behind."
         )
     temperature = float(np.exp(result.x))
+    # Landing on a bound means the likelihood was still improving there, so the value
+    # is not a minimum and calibrating with it would be guesswork.
     at_lower = temperature <= bounds[0] * 1.001
     at_upper = temperature >= bounds[1] * 0.999
     if at_lower or at_upper:
-        raise CalibrationError(
+        return _fail(
             f"temperature reached the search bound ({temperature:.4f}); the optimiser "
             "did not find a minimum, which usually means near-degenerate validation "
             "outcomes rather than a calibration that scaling can fix"
@@ -258,6 +289,11 @@ def select_threshold(
             raise CalibrationError(
                 f"target_sensitivity must lie in (0, 1], got {target_sensitivity}"
             )
+        # Search the observed scores rather than taking a quantile: a quantile
+        # interpolates between observations and returns a cut point no patient
+        # actually scored, so the implemented rule would not be the specified one.
+        # Among thresholds meeting the target, the highest gives the best
+        # specificity the sensitivity constraint allows.
         candidates = np.unique(p)
         sensitivities = (positives[:, None] >= candidates[None, :]).mean(axis=0)
         meeting = candidates[sensitivities >= target_sensitivity]
@@ -297,6 +333,7 @@ def calibrate_fold(
     view_col: str = "view",
     min_positives_per_view: int = 25,
     min_negatives_per_view: int = 25,
+    uncalibratable: str = "identity",
 ) -> FoldCalibration:
     """Fit temperatures and thresholds on one fold's validation predictions.
 
@@ -310,6 +347,20 @@ def calibrate_fold(
         The threshold is then selected from the *combined* calibrated validation
         population either way, so the arms differ only in calibration and not in the
         decision policy applied to AP and PA patients.
+    uncalibratable
+        What to do with a label whose temperature cannot be fitted. ``"identity"``
+        leaves its scores untouched at ``T = 1`` and records the reason on the result;
+        ``"raise"`` refuses.
+
+        The default is ``"identity"`` because refusing costs more than it protects.
+        A label can be perfectly usable for the study's estimand while being
+        uncalibratable: the AP-PA comparison needs positives, of which Atelectasis at
+        CheXpert has 1,249, but calibration needs negatives, of which it has 29. Since
+        temperature scaling is monotone it never changes the ranking, so a label left
+        at ``T = 1`` still yields a valid threshold and a valid gap - only its
+        *probabilities* stay overconfident. Refusing would demote a label after the
+        pre-specified gate had passed it, which is the kind of after-the-fact change
+        the gate exists to prevent.
 
     Returns
     -------
@@ -334,18 +385,33 @@ def calibrate_fold(
         truth = validation[truth_col].to_numpy(dtype=float)
 
         if arm == "global":
-            temperature = fit_temperature(scores, truth)
+            try:
+                temperature = fit_temperature(scores, truth)
+            except CalibrationError as exc:
+                if uncalibratable != "identity":
+                    raise
+                temperature = 1.0
+                result.fallbacks[label] = str(exc)
             result.temperatures[label] = {"global": temperature}
             calibrated = apply_temperature(scores, temperature)
         else:
-            per_view = fit_view_temperatures(
-                scores, truth, views,
-                min_positives=min_positives_per_view,
-                min_negatives=min_negatives_per_view,
-            )
+            try:
+                per_view = fit_view_temperatures(
+                    scores, truth, views,
+                    min_positives=min_positives_per_view,
+                    min_negatives=min_negatives_per_view,
+                )
+            except CalibrationError as exc:
+                if uncalibratable != "identity":
+                    raise
+                # The pooled fit failed, so no view can be fitted either.
+                per_view = {"__pooled__": 1.0}
+                result.fallbacks[label] = str(exc)
             result.temperatures[label] = per_view
             calibrated = _apply_by_view(scores, views, per_view)
 
+        # One threshold for the whole fold-label pair: the arms must differ in
+        # calibration alone, or a change in the fairness gap could not be attributed.
         threshold, achieved = select_threshold(
             calibrated, truth, target_sensitivity=target_sensitivity, rule=threshold_rule
         )
@@ -497,10 +563,17 @@ def calibration_report(
     slope/intercept say *how* the calibration is wrong - a slope below 1 is the
     signature of overconfidence - rather than only how much.
 
-    The by-view columns are the informative ones: if calibration error differs between
-    AP and PA after global scaling, the model's confidence depends on acquisition.
-    That is a property of the model. Whether it produces demographic disparity is a
-    separate question, answered by the primary analysis.
+    **How to read the by-view columns.** If calibration error differs between AP and
+    PA after global scaling, the model's *confidence* varies with acquisition. That is
+    diagnostic evidence about the model, and it is not the study's endpoint.
+
+    The primary analysis asks a different and decision-level question: whether the
+    *false-negative rate* differs between AP and PA once a single frozen threshold is
+    applied to both, and whether that difference survives standardising the two
+    acquisition arms to a common age and sex distribution. A model could be equally
+    well calibrated on both views and still miss more disease on one of them, or be
+    differently calibrated on the two and still miss disease at the same rate. These
+    columns motivate the question; they do not answer it.
     """
     rows = []
     for label in labels:

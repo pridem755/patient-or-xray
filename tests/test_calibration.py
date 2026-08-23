@@ -99,6 +99,7 @@ class TestViewTemperatures:
         rng = np.random.default_rng(seed)
         views = rng.choice(["AP", "PA"], n)
         truth = rng.binomial(1, 0.3, n).astype(float)
+        # AP scores deliberately sharper than PA
         sharp = np.where(views == "AP", 3.0, 1.0)
         honest = np.clip(rng.normal(0.3 + 0.4 * truth, 0.15), 0.01, 0.99)
         logit = np.log(honest / (1 - honest)) * sharp
@@ -365,3 +366,103 @@ class TestThresholdUsesObservedScores:
         truth = np.array([1.0, 1.0, 0.0])
         threshold, achieved = select_threshold(scores, truth, target_sensitivity=1.0)
         assert achieved == 1.0
+
+
+class TestUncalibratableLabels:
+    """A label can be usable for the study while being uncalibratable.
+
+    The AP-PA comparison needs positives; calibration needs negatives. Atelectasis at
+    CheXpert has 1,249 of the former and 29 of the latter, and its scores do not
+    separate the classes in the direction the outcomes imply - so the likelihood
+    improves indefinitely by flattening toward the base rate and there is no minimum
+    to find.
+    """
+
+    def _degenerate(self, n_pos=1249, n_neg=29, seed=0):
+        """Scores that point the wrong way: no temperature can fix the ordering."""
+        rng = np.random.default_rng(seed)
+        truth = np.concatenate([np.ones(n_pos), np.zeros(n_neg)])
+        score = np.concatenate([rng.uniform(0.01, 0.10, n_pos),
+                                rng.uniform(0.90, 0.99, n_neg)])
+        return score, truth
+
+    def test_raise_mode_refuses(self):
+        score, truth = self._degenerate()
+        with pytest.raises(CalibrationError, match="search bound"):
+            fit_temperature(score, truth)
+
+    def test_identity_mode_returns_one(self):
+        """T = 1 leaves the scores untouched rather than distorting them."""
+        score, truth = self._degenerate()
+        assert fit_temperature(score, truth, on_failure="identity") == 1.0
+
+    def test_identity_mode_still_fits_where_it_can(self):
+        """The fallback must not suppress a perfectly good fit."""
+        score, truth = overconfident(sharpness=2.5)
+        fitted = fit_temperature(score, truth, on_failure="identity")
+        assert fitted == pytest.approx(fit_temperature(score, truth))
+        assert fitted != 1.0
+
+    def test_unknown_mode_raises(self):
+        score, truth = overconfident()
+        with pytest.raises(CalibrationError, match="unknown on_failure"):
+            fit_temperature(score, truth, on_failure="invented")
+
+    def _frame(self):
+        score, truth = self._degenerate()
+        rng = np.random.default_rng(1)
+        return pd.DataFrame({
+            "patient_id": range(len(truth)),
+            "view": rng.choice(["AP", "PA"], len(truth)),
+            "Atelectasis_score": score, "Atelectasis_true": truth,
+        })
+
+    def test_calibrate_fold_falls_back_and_records_why(self):
+        result = calibrate_fold(self._frame(), ["Atelectasis"], fold=0, arm="global")
+        assert result.temperatures["Atelectasis"]["global"] == 1.0
+        assert "Atelectasis" in result.fallbacks
+        assert "search bound" in result.fallbacks["Atelectasis"]
+
+    def test_threshold_is_still_selected(self):
+        """Thresholding needs positives, of which there are plenty."""
+        result = calibrate_fold(self._frame(), ["Atelectasis"], fold=0, arm="global")
+        assert result.achieved_sensitivity["Atelectasis"] >= 0.89
+
+    def test_fallback_is_visible_in_the_saved_table(self):
+        """A reader must be able to see which estimates rest on uncalibrated scores."""
+        frame = calibrate_fold(self._frame(), ["Atelectasis"], fold=0,
+                               arm="global").to_frame()
+        row = frame.iloc[0]
+        assert row.calibration_fallback
+        assert row.fallback_reason
+
+    def test_view_arm_falls_back_too(self):
+        result = calibrate_fold(self._frame(), ["Atelectasis"], fold=0, arm="view")
+        assert "Atelectasis" in result.fallbacks
+        assert result.temperatures["Atelectasis"]["__pooled__"] == 1.0
+
+    def test_raise_mode_still_available(self):
+        with pytest.raises(CalibrationError):
+            calibrate_fold(self._frame(), ["Atelectasis"], fold=0,
+                           arm="global", uncalibratable="raise")
+
+    def test_a_healthy_label_is_not_flagged(self):
+        validation = make_fold(seed=0)
+        result = calibrate_fold(validation, LABELS, fold=0, arm="global")
+        assert not result.fallbacks
+        assert not result.to_frame().calibration_fallback.any()
+
+    def test_applying_an_identity_temperature_leaves_scores_unchanged(self):
+        frame = self._frame()
+        result = calibrate_fold(frame, ["Atelectasis"], fold=0, arm="global")
+        scored = apply_calibration(frame, result, ["Atelectasis"])
+        assert np.allclose(scored["Atelectasis_calibrated"],
+                           scored["Atelectasis_score"], atol=1e-6)
+
+    def test_ranking_is_preserved_so_the_gap_is_still_valid(self):
+        """Temperature scaling is monotone; T = 1 trivially so."""
+        frame = self._frame()
+        result = calibrate_fold(frame, ["Atelectasis"], fold=0, arm="global")
+        scored = apply_calibration(frame, result, ["Atelectasis"])
+        assert np.array_equal(np.argsort(scored["Atelectasis_score"]),
+                              np.argsort(scored["Atelectasis_calibrated"]))

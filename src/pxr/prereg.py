@@ -323,9 +323,24 @@ predictions and frozen before its test patients are scored.
 {thresh['sensitivity_rule']} is reported as a sensitivity analysis.
 
 **Calibration.** {cfg.analysis['calibration']['primary']}, fitted per fold on
-validation data. The {cfg.analysis['calibration']['primary_arm']} arm is primary;
-{cfg.analysis['calibration']['secondary_arm']}-conditional is a secondary intervention
-analysis, so the phenomenon is measured before it is corrected.
+validation data, {cfg.analysis['calibration']['primary_arm']} across views — one
+temperature per fold and label, applied to AP and PA alike.
+
+{cfg.analysis['calibration']['sensitivity_arm'].capitalize()}-conditional scaling is
+*not* a competing arm. Fitting separate AP and PA temperatures partially corrects the
+acquisition-specific confidence difference before the disparity is measured, which
+changes the estimand. It is a pre-specified sensitivity analysis asking whether the
+disparity is robust to view-specific calibration.
+
+A single threshold per label is applied across both views. Separate thresholds by view
+would alter the very AP–PA difference the study measures, so the disparity would
+partly reflect a decision policy chosen by the analyst.
+
+**Where a label cannot be calibrated**, it passes through at *T* = 1 with the reason
+recorded. A temperature needs negatives while a fixed-sensitivity threshold needs only
+positives, and the two diverge sharply for some labels. Temperature scaling is
+monotone, so ranking is untouched: the threshold and the gap remain valid and only the
+probabilities stay overconfident. Affected labels are named in the results.
 
 **Uncertainty.** {boot['replicates']:,} {boot['method'].replace('_', ' ')} replicates,
 {boot['ci']:.0%} intervals. A single resample serves the raw and standardised gaps so

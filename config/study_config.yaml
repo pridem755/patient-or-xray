@@ -243,10 +243,11 @@ analysis:
     sensitivity: platt_scaling
     conditioning: [global, view]         
     primary_arm: global
-    secondary_arm: view
+    sensitivity_arm: view
     fit_on: source_validation_only
     min_positives_per_view: 25
     min_negatives_per_view: 25
+    uncalibratable: identity
   bootstrap:
     replicates: 2000
     method: patient_bootstrap
