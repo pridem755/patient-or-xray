@@ -13,6 +13,7 @@ paths:
   raw_zips: data/raw_zips
   metadata: data/metadata
   cohorts: data/cohorts
+  manifests: data/manifests
   image_cache: data/image_cache
   splits: data/splits
   models: models
