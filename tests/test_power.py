@@ -5,7 +5,6 @@ import pandas as pd
 import pytest
 
 from pxr.stats.power import (
-    DEFAULT_CONTRASTS,
     PowerError,
     add_age_group,
     apply_coarsening_ladder,
@@ -109,29 +108,53 @@ class TestMinimumDetectableEffect:
 
 
 class TestCellCounts:
+    """Cells are now one per site x label, split by acquisition rather than demography."""
+
     def test_counts_positives_not_patients(self):
-        cohort = make_cohort(n=400)
-        counts = cell_positive_counts(cohort, LABELS)
-        row = counts[(counts.label == "Cardiomegaly") & (counts.view == "AP")
-                     & (counts.stratum == "sex")].iloc[0]
-        expected = int(((cohort.Cardiomegaly == 1) & (cohort.view == "AP")
-                        & (cohort.sex == "Female")).sum())
-        assert row.n_a == expected
+        """Precision comes from positives; cohort size is irrelevant to the gate."""
+        frame = make_cohort(n=1000)
+        counts = cell_positive_counts(frame, ["Pneumonia"])       # 1% prevalence
+        row = counts.iloc[0]
+        assert row["n_a"] + row["n_b"] < 100 < len(frame)
 
-    def test_one_row_per_label_view_stratum(self):
-        counts = cell_positive_counts(make_cohort(), LABELS)
-        assert len(counts) == len(LABELS) * 2 * len(DEFAULT_CONTRASTS)
+    def test_one_row_per_label(self):
+        """The whole positive cohort splits two ways, not eight."""
+        frame = make_cohort(n=4000)
+        counts = cell_positive_counts(frame, ["Cardiomegaly", "Pneumonia"])
+        assert len(counts) == 2
+        assert set(counts.label) == {"Cardiomegaly", "Pneumonia"}
 
-    def test_age_contrast_is_the_clinical_threshold_not_the_extreme_bands(self):
-        """Extremes maximise any monotone effect while sitting in the thinnest cells."""
-        counts = cell_positive_counts(make_cohort(), LABELS)
-        age = counts[counts.stratum == "age_group"].iloc[0]
-        assert (age.level_a, age.level_b) == ("<65", ">=65")
-        assert "age_bin" not in set(counts.stratum)   # bands stay descriptive
+    def test_arms_are_the_acquisition_levels(self):
+        counts = cell_positive_counts(make_cohort(n=4000), ["Cardiomegaly"])
+        row = counts.iloc[0]
+        assert row["stratum"] == "view"
+        assert (row["level_a"], row["level_b"]) == ("PA", "AP")
 
-    def test_missing_view_column_raises(self):
+    def test_demographic_imbalance_between_arms_is_reported(self):
+        """Standardisation has to close this, so it is visible before the analysis."""
+        counts = cell_positive_counts(make_cohort(n=6000), ["Cardiomegaly"],
+                                      adjust_for=["age_group", "sex"])
+        columns = [c for c in counts.columns if "_in_" in c]
+        assert any("age_group" in c for c in columns)
+        assert any("sex" in c for c in columns)
+
+    def test_age_group_derived_when_absent(self):
+        frame = make_cohort(n=2000).drop(columns=["age_group"], errors="ignore")
+        counts = cell_positive_counts(frame, ["Cardiomegaly"],
+                                      adjust_for=["age_group"], age_threshold=65)
+        assert any("age_group" in c for c in counts.columns)
+
+    def test_missing_exposure_column_raises(self):
+        frame = make_cohort(n=500).drop(columns=["view"])
         with pytest.raises(PowerError, match="view"):
-            cell_positive_counts(pd.DataFrame({"sex": ["Male"]}), LABELS)
+            cell_positive_counts(frame, ["Cardiomegaly"])
+
+    def test_cells_are_far_larger_than_the_demographic_design_allowed(self):
+        """The point of the inversion: the gate stops being the binding constraint."""
+        frame = make_cohort(n=40000)
+        counts = cell_positive_counts(frame, ["Cardiomegaly"])
+        row = counts.iloc[0]
+        assert min(row["n_a"], row["n_b"]) > 1000
 
 
 class TestEvaluateCells:
@@ -166,7 +189,7 @@ class TestCoarseningLadder:
 
     def test_data_derived_age_pooling_is_rejected(self):
         """A median taken from the cohorts would make the contrast data-dependent."""
-        with pytest.raises(PowerError, match="Age pooling is no longer a rung"):
+        with pytest.raises(PowerError, match="Stratum pooling is no longer a rung"):
             apply_coarsening_ladder({"s": make_cohort()}, LABELS,
                                     ["pool_age_bins_to_median_split"])
 
@@ -176,7 +199,7 @@ class TestCoarseningLadder:
             cohorts, LABELS, self.LADDER, replicates=300, seed=0
         )
         assert set(applied) == set(LABELS)
-        assert set(table.columns) >= {"site", "label", "view", "mde", "powered"}
+        assert set(table.columns) >= {"site", "label", "stratum", "mde", "powered"}
 
     def test_hopeless_label_is_demoted(self):
         cohorts = {"mimic-cxr": make_cohort("mimic-cxr", 400, seed=2)}
@@ -294,6 +317,54 @@ class TestAgeGroup:
             add_age_group(pd.DataFrame({"sex": ["Male"]}))
 
     def test_derived_automatically_when_absent(self):
+        """Still derived, but now for adjustment rather than to define cells.
+
+        The stratum column names the exposure now, so age appears in the imbalance
+        columns rather than as a comparison of its own.
+        """
         cohort = make_cohort().drop(columns=["age_bin"])
-        counts = cell_positive_counts(cohort, LABELS)
-        assert "age_group" in set(counts.stratum)
+        counts = cell_positive_counts(cohort, LABELS, adjust_for=["age_group"])
+        assert set(counts.stratum) == {"view"}
+        assert any("age_group" in column for column in counts.columns)
+
+
+class TestLadderRespectsInferentialSites:
+    """A descriptive site must not trigger a demotion."""
+
+    LADDER = ["demote_label_to_exploratory", "report_descriptively_only"]
+
+    def _cohorts(self):
+        """Two rich sites and one thin one, all with the same labels."""
+        rich_a = make_cohort("mimic-cxr", 30000, seed=1)
+        rich_b = make_cohort("chexpert", 30000, seed=2)
+        thin = make_cohort("nih", 300, seed=3)
+        return {"mimic-cxr": rich_a, "chexpert": rich_b, "nih": thin}
+
+    def test_thin_site_demotes_everything_when_not_excluded(self):
+        _, applied = apply_coarsening_ladder(
+            self._cohorts(), ["Cardiomegaly"], self.LADDER, replicates=400, seed=0
+        )
+        assert applied["Cardiomegaly"] == "demote_label_to_exploratory"
+
+    def test_thin_site_does_not_demote_when_descriptive(self):
+        _, applied = apply_coarsening_ladder(
+            self._cohorts(), ["Cardiomegaly"], self.LADDER,
+            inferential_sites=["mimic-cxr", "chexpert"], replicates=400, seed=0,
+        )
+        assert applied["Cardiomegaly"] == "none"
+
+    def test_failure_at_an_inferential_site_still_demotes(self):
+        cohorts = self._cohorts()
+        cohorts["mimic-cxr"] = make_cohort("mimic-cxr", 300, seed=4)   # now thin too
+        _, applied = apply_coarsening_ladder(
+            cohorts, ["Cardiomegaly"], self.LADDER,
+            inferential_sites=["mimic-cxr", "chexpert"], replicates=400, seed=0,
+        )
+        assert applied["Cardiomegaly"] == "demote_label_to_exploratory"
+
+    def test_unknown_inferential_site_raises(self):
+        with pytest.raises(PowerError, match="no cells from inferential_sites"):
+            apply_coarsening_ladder(
+                self._cohorts(), ["Cardiomegaly"], self.LADDER,
+                inferential_sites=["padchest"], replicates=200, seed=0,
+            )

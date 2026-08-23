@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 
 import pandas as pd
 import pytest
@@ -53,9 +54,20 @@ def nih_row(idx, pid, findings="No Finding", view="PA", sex="M", age=50):
     }
 
 
-def write_chexpert(d, rows, labels=None, label_name="findings_fixed.json"):
+def write_chexpert(d, rows, labels=None, label_name=None):
+    """Write a CheXpert fixture, naming the label file as the config expects.
+
+    The filename is read from the configuration rather than hard-coded: the study
+    switched label files after report_fixed.json was found to be misaligned in the
+    release, and a fixture that names one file while the loader reads another fails
+    in a way that looks like a loader bug.
+    """
     """CheXpert Plus layout: metadata CSV + separate CheXbert JSONL labels."""
     pd.DataFrame(rows).to_csv(d / "df_chexpert_plus_240401.csv", index=False)
+    if label_name is None:
+        from pxr.config import load_config
+        spec = load_config(REAL).sites["chexpert"]["metadata_files"]["labels"]
+        label_name = pathlib.Path(spec).name
     lab_dir = d / "chexbert_labels"
     lab_dir.mkdir(exist_ok=True)
     if labels is None:
