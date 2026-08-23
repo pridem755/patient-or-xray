@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from pxr.config import load_config
+from pxr.prereg import PreregError, render_analysis_plan
+
+REAL = "config/study_config.yaml"
+
+
+@pytest.fixture
+def cfg():
+    return load_config(REAL)
+
+
+@pytest.fixture
+def tiers():
+    return pd.DataFrame([
+        {"label": "Atelectasis", "tier": "primary", "n_powered": 8,
+         "n_gating_cells": 8, "worst_mde": 0.056, "reason": "all cells powered"},
+        {"label": "Cardiomegaly", "tier": "primary", "n_powered": 8,
+         "n_gating_cells": 8, "worst_mde": 0.059, "reason": "all cells powered"},
+        {"label": "Pneumonia", "tier": "exploratory", "n_powered": 6,
+         "n_gating_cells": 8, "worst_mde": 0.150, "reason": "powered at 1/2 sites"},
+    ])
+
+
+@pytest.fixture
+def coupling():
+    return pd.DataFrame([
+        {"site": "mimic-cxr", "term": "age_decade", "odds_ratio": 1.4076,
+         "ci_low": 1.3945, "ci_high": 1.4208, "p_value": 0.0},
+    ])
+
+
+@pytest.fixture
+def cohorts():
+    return pd.DataFrame([
+        {"site": "mimic-cxr", "patients": "60,511", "AP": "41.7%"},
+        {"site": "chexpert", "patients": "64,608", "AP": "77.3%"},
+    ])
+
+
+class TestRendering:
+    def test_states_the_primary_family(self, cfg, tiers, coupling, cohorts):
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert "**Primary (2).** Atelectasis, Cardiomegaly" in plan
+        assert "Pneumonia" in plan
+
+    def test_reads_values_from_config_not_hardcoded(self, cfg, tiers, coupling, cohorts):
+        """A plan that drifts from the config is worse than no plan."""
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert cfg.config_hash in plan
+        assert str(cfg.primary_age_threshold) in plan
+        assert cfg.model["architecture"] in plan
+        assert cfg.model["early_stopping"]["monitor"] in plan
+
+    def test_names_inferential_and_descriptive_sites(self, cfg, tiers, coupling, cohorts):
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        for site in cfg.inferential_sites:
+            assert site in plan
+        assert "does not decide which labels are confirmatory" in plan
+
+    def test_records_all_three_outcomes_as_prespecified(self, cfg, tiers, coupling, cohorts):
+        """None of the three is the hoped-for result; all are publishable."""
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        for outcome in ("demographic_attenuation", "demographically_robust",
+                        "demographic_masking"):
+            assert outcome in plan
+
+    def test_states_that_the_names_claim_only_what_is_adjusted(self, cfg, tiers,
+                                                               coupling, cohorts):
+        """Only measured age and sex are standardised, so the names must be narrow."""
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert "acquisition-associated" in plan.lower()
+        assert "measured" in plan
+
+    def test_states_what_the_freeze_does_not_guarantee(self, cfg, tiers, coupling, cohorts):
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert "does not make the study assumption-free" in plan
+        assert "different labellers" in plan
+
+    def test_includes_sensitivity_when_supplied(self, cfg, tiers, coupling, cohorts):
+        sens = pd.DataFrame({"FNR=20%": ["primary"], "stable": [True]},
+                            index=["Atelectasis"])
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts, sensitivity=sens)
+        assert "Sensitivity of the tier assignment" in plan
+
+    def test_omits_sensitivity_section_when_absent(self, cfg, tiers, coupling, cohorts):
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert "Sensitivity of the tier assignment" not in plan
+
+
+class TestGuards:
+    def test_no_primary_label_refuses_to_render(self, cfg, coupling, cohorts):
+        """An unresolved gate must not be frozen into a plan."""
+        empty = pd.DataFrame([{"label": "Pneumonia", "tier": "exploratory"}])
+        with pytest.raises(PreregError, match="no label reached the primary tier"):
+            render_analysis_plan(cfg, empty, coupling, cohorts)
+
+    def test_malformed_tier_table_rejected(self, cfg, coupling, cohorts):
+        with pytest.raises(PreregError, match="must contain"):
+            render_analysis_plan(cfg, pd.DataFrame([{"name": "x"}]), coupling, cohorts)

@@ -10,9 +10,20 @@ __all__ = [
     "GapEstimate",
     "StandardisedGap",
     "DEFAULT_REFERENCE_MIX",
+    "DEFAULT_ADJUSTMENT_STRATA",
+    "DEFAULT_AGE_BANDS",
+    "DEFAULT_AGE_BAND_LABELS",
+    "add_age_band",
+    "acquisition_gap",
+    "demographic_support",
+    "analyse_acquisition",
+    "AcquisitionAnalysis",
+    "reference_distribution",
+    "standardise_by_strata",
     "EQUIVALENCE_MARGIN",
     "MIN_POSITIVES_PER_CELL",
     "MAX_REWEIGHT_DISTANCE",
+    "MAX_REWEIGHT_RATIO",
     "false_negative_rate",
     "group_gap",
     "within_view_gaps",
@@ -30,8 +41,14 @@ EQUIVALENCE_MARGIN = 0.02
 
 MIN_POSITIVES_PER_CELL = 10
 
+MAX_REWEIGHT_RATIO = 3.0
+
 MAX_REWEIGHT_DISTANCE = 0.30
 
+DEFAULT_ADJUSTMENT_STRATA: tuple[str, ...] = ("age_band", "sex")
+
+DEFAULT_AGE_BANDS: tuple[int, ...] = (18, 40, 60, 80, 121)
+DEFAULT_AGE_BAND_LABELS: tuple[str, ...] = ("18-39", "40-59", "60-79", "80+")
 DEFAULT_REFERENCE_MIX: dict[str, float] = {"AP": 0.5, "PA": 0.5}
 
 
@@ -95,22 +112,27 @@ class StandardisedGap:
     def verdict(self) -> str:
         """Which pre-specified outcome the interval supports.
 
-        Independence requires the whole interval to lie within the equivalence
-        margin, not merely to cover zero. An interval covering zero establishes only
-        that a shift was not detected - which is compatible with a substantial one
-        the study lacked power to find. Judging independence by interval *width*
-        would make matters worse still: a narrow interval centred at +0.04 is a
-        precisely estimated attenuation, not an absence of effect.
+        ``demographically_robust`` requires the whole interval to lie within the
+        equivalence margin, not merely to cover zero. An interval covering zero
+        establishes only that a shift was not detected - compatible with a substantial
+        one the study lacked power to find. Judging it by interval *width* would be
+        worse still: a narrow interval centred at +0.04 is a precisely estimated
+        attenuation, not an absence of one.
+
+        The label says the disparity survived adjustment for measured age and sex. It
+        does not say the disparity is caused by acquisition: AP imaging also marks
+        severity, positioning, equipment and care setting, none of which are adjusted
+        here.
         """
         if np.isnan(self.delta_ci_low):
             return "not estimated"
         if self.delta_ci_low > 0:
-            return "attenuation"
+            return "demographic_attenuation"
         if self.delta_ci_high < 0:
-            return "masking"
+            return "demographic_masking"
         inside = (self.delta_ci_low >= -self.equivalence_margin
                   and self.delta_ci_high <= self.equivalence_margin)
-        return "independence" if inside else "inconclusive"
+        return "demographically_robust" if inside else "inconclusive"
 
     def as_row(self) -> dict:
         return {
@@ -282,6 +304,59 @@ def within_view_gaps(
 # --------------------------------------------------------------------------- #
 
 
+def reference_distribution(
+    frame: pd.DataFrame,
+    label: str,
+    strata: tuple[str, ...] = DEFAULT_ADJUSTMENT_STRATA,
+) -> pd.Series:
+    """The demographic distribution both acquisition arms are reweighted to.
+
+    Taken from the site's own disease-positive patients, pooled across views. Using
+    the combined population rather than an external standard keeps the reweighting as
+    small as it can be while still equalising the arms - each arm moves toward the
+    site's own case mix rather than toward an arbitrary target, so the standardised
+    rate describes a population that site actually treats.
+    """
+    positives = frame[frame[f"{label}_true"] == 1]
+    if not len(positives):
+        return pd.Series(dtype=float)
+    counts = positives.groupby(list(strata)).size()
+    return counts / counts.sum()
+
+
+def standardise_by_strata(
+    frame: pd.DataFrame,
+    label: str,
+    reference: pd.Series,
+    strata: tuple[str, ...] = DEFAULT_ADJUSTMENT_STRATA,
+) -> float:
+    """False-negative rate this arm would show under the reference demographics.
+
+    Direct standardisation: each stratum's observed rate is kept as it is and
+    reweighted to the reference share. Nothing is dropped and no patient is
+    duplicated - only the weight each demographic stratum carries changes.
+
+    Returns ``nan`` if any referenced stratum has no positive patients in this arm: a
+    rate cannot be assigned to a stratum the arm never contained, and assuming one
+    would be extrapolation rather than reweighting.
+    """
+    positives = frame[frame[f"{label}_true"] == 1]
+    if not len(positives) or reference.empty:
+        return float("nan")
+
+    predicted = f"{label}_predicted"
+    total = 0.0
+    for key, weight in reference.items():
+        mask = np.ones(len(positives), dtype=bool)
+        values = key if isinstance(key, tuple) else (key,)
+        for column, value in zip(strata, values, strict=True):
+            mask &= (positives[column] == value).to_numpy()
+        if not mask.any():
+            return float("nan")
+        total += weight * float((positives.loc[mask, predicted] == 0).mean())
+    return total
+
+
 def standardise_rate(
     frame: pd.DataFrame,
     label: str,
@@ -431,6 +506,7 @@ def delta_gap(
     for _ in range(replicates):
         order = rng.integers(0, n_positive, n_positive)
         r, st = _gaps_from_arrays(arrays, order, reference)
+
         if np.isnan(r) or np.isnan(st):
             discarded += 1
             continue
@@ -493,8 +569,281 @@ def bootstrap_gap_ci(
     return float(np.percentile(draws, low)), float(np.percentile(draws, high))
 
 
+
+
 # --------------------------------------------------------------------------- #
-# Interaction
+# Primary analysis: acquisition as the exposure
+# --------------------------------------------------------------------------- #
+
+
+def add_age_band(
+    frame: pd.DataFrame,
+    *,
+    edges: tuple[int, ...] = DEFAULT_AGE_BANDS,
+    labels: tuple[str, ...] = DEFAULT_AGE_BAND_LABELS,
+    column: str = "age_band",
+) -> pd.DataFrame:
+    """Attach the standardisation age bands, from the pre-specified edges."""
+    if "age" not in frame.columns:
+        raise FairnessError("frame has no 'age' column to band")
+    out = frame.copy()
+    out[column] = pd.cut(out["age"], bins=list(edges), labels=list(labels),
+                         right=False, include_lowest=True).astype(str)
+    return out
+
+
+def acquisition_gap(
+    frame: pd.DataFrame,
+    label: str,
+    *,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    site: str = "",
+) -> GapEstimate:
+    """Stage one: the raw difference in missed-diagnosis rate between AP and PA.
+
+    ``gap = FNR_AP − FNR_PA``, so a positive value means disease is missed more often
+    on AP films. Computed among disease-positive patients, using the label's whole
+    positive cohort split two ways.
+    """
+    reference, exposed = levels
+    if view_col not in frame.columns:
+        raise FairnessError(f"frame lacks the {view_col!r} column")
+    arm_ref = frame[frame[view_col] == reference]
+    arm_exp = frame[frame[view_col] == exposed]
+    truth = f"{label}_true"
+    return GapEstimate(
+        label=label, site=site, stratum=view_col,
+        level_a=reference, level_b=exposed,
+        rate_a=false_negative_rate(arm_ref, label),
+        rate_b=false_negative_rate(arm_exp, label),
+        gap=false_negative_rate(arm_exp, label) - false_negative_rate(arm_ref, label),
+        n_a=int((arm_ref[truth] == 1).sum()), n_b=int((arm_exp[truth] == 1).sum()),
+        view="both",
+    )
+
+
+def demographic_support(
+    frame: pd.DataFrame,
+    label: str,
+    *,
+    strata: tuple[str, ...] = DEFAULT_ADJUSTMENT_STRATA,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    min_positives: int = MIN_POSITIVES_PER_CELL,
+    max_reweight_distance: float = MAX_REWEIGHT_DISTANCE,
+    max_reweight_ratio: float = MAX_REWEIGHT_RATIO,
+) -> tuple[bool, str, pd.DataFrame]:
+    """Can both acquisition arms be reweighted to a common demographic distribution?
+
+    This is the positivity condition for *this* design, and it runs in the opposite
+    direction to a demographic-fairness one. There, the question is whether each
+    demographic group contains both views. Here it is whether each acquisition arm
+    contains enough patients in every demographic stratum used for standardisation -
+    because a stratum absent from the AP arm has no rate to reweight, and one barely
+    present has a rate estimated from almost nothing that then carries the reference
+    weight.
+
+    Both failure modes are invisible to the power gate, which sees only arm totals: an
+    arm of three thousand positives can still hold four patients aged 18-39.
+
+    Returns
+    -------
+    (ok, note, detail)
+        ``detail`` gives, per arm and stratum, the positive count, the arm's observed
+        share, the reference share it will be moved to, and the distance between them.
+    """
+    reference = reference_distribution(frame, label, strata=strata)
+    if reference.empty:
+        return False, "no positive patients", pd.DataFrame()
+
+    truth = f"{label}_true"
+    rows, problems = [], []
+    for arm in levels:
+        positives = frame[(frame[view_col] == arm) & (frame[truth] == 1)]
+        total = len(positives)
+        for key, target in reference.items():
+            values = key if isinstance(key, tuple) else (key,)
+            mask = np.ones(len(positives), dtype=bool)
+            for column, value in zip(strata, values, strict=True):
+                mask &= (positives[column] == value).to_numpy()
+            n = int(mask.sum())
+            observed = n / total if total else float("nan")
+            distance = abs(observed - target) if total else float("nan")
+            ratio = (float(target) / observed) if observed else float("inf")
+            rows.append({
+                "arm": arm, "stratum": " x ".join(str(v) for v in values),
+                "n_positive": n,
+                "observed_share": round(observed, 4) if total else float("nan"),
+                "reference_share": round(float(target), 4),
+                "reweight_distance": round(distance, 4) if total else float("nan"),
+                "reweight_ratio": round(ratio, 2) if np.isfinite(ratio) else float("inf"),
+            })
+            name = f"{arm}/{'x'.join(str(v) for v in values)}"
+            if n < min_positives:
+                problems.append(f"{name}: {n} positives")
+            elif ratio > max_reweight_ratio:
+                problems.append(f"{name}: weight multiplied {ratio:.1f}x")
+            elif not np.isnan(distance) and distance > max_reweight_distance:
+                problems.append(
+                    f"{name}: observed {observed:.2f} reweighted to {float(target):.2f}"
+                )
+    return (not problems), "; ".join(problems), pd.DataFrame(rows)
+
+
+@dataclass
+class AcquisitionAnalysis:
+    """The primary result for one label at one site."""
+
+    label: str
+    site: str
+    raw: GapEstimate
+    standardised: StandardisedGap
+    support: pd.DataFrame = field(default_factory=pd.DataFrame)
+    notes: list[str] = field(default_factory=list)
+
+    def as_row(self) -> dict:
+        row = self.standardised.as_row()
+        row.update({
+            "fnr_PA": self.raw.rate_a, "fnr_AP": self.raw.rate_b,
+            "n_PA": self.raw.n_a, "n_AP": self.raw.n_b,
+            "raw_significant": self.raw.significant,
+            "notes": "; ".join(self.notes),
+        })
+        return row
+
+
+def analyse_acquisition(
+    frame: pd.DataFrame,
+    label: str,
+    *,
+    site: str = "",
+    strata: tuple[str, ...] = DEFAULT_ADJUSTMENT_STRATA,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    replicates: int = 2000,
+    ci: float = 0.95,
+    seed: int = 42,
+    equivalence_margin: float = EQUIVALENCE_MARGIN,
+    min_positives: int = MIN_POSITIVES_PER_CELL,
+    max_reweight_distance: float = MAX_REWEIGHT_DISTANCE,
+    max_reweight_ratio: float = MAX_REWEIGHT_RATIO,
+) -> AcquisitionAnalysis:
+    """The study's primary analysis: is it the patient, or is it the X-ray?
+
+    Three quantities, from one pass over the disease-positive patients:
+
+    1. ``Gap_raw = FNR_AP − FNR_PA`` — do AP films miss more disease?
+    2. ``Gap_standardised`` — the same difference with both arms reweighted to the
+       site's own demographic distribution, so they are comparable on age and sex.
+    3. ``ΔGap = Gap_raw − Gap_standardised`` — how much of the disparity was the
+       patients rather than the acquisition.
+
+    A single patient-level bootstrap serves all three. Beyond being cheaper than
+    three separate ones, it is what makes the interval on ΔGap correct: the raw and
+    standardised gaps come from the same patients and are strongly correlated, so
+    estimating them independently and differencing would badly overstate the
+    uncertainty on the quantity the conclusion rests on.
+
+    No interaction model and no within-view demographic gaps are computed here. Those
+    remain available as :func:`interaction_model` and :func:`within_view_gaps` for the
+    supplementary analyses, but the primary sequence is deliberately narrow: raw gap,
+    standardisation, replication.
+    """
+    notes: list[str] = []
+    truth, predicted = f"{label}_true", f"{label}_predicted"
+    for column in (truth, predicted, view_col, *strata):
+        if column not in frame.columns:
+            raise FairnessError(f"frame lacks {column!r}")
+
+    raw_estimate = acquisition_gap(frame, label, view_col=view_col,
+                                   levels=levels, site=site)
+    reference = reference_distribution(frame, label, strata=strata)
+    ok, note, support = demographic_support(
+        frame, label, strata=strata, view_col=view_col, levels=levels,
+        min_positives=min_positives, max_reweight_distance=max_reweight_distance,
+        max_reweight_ratio=max_reweight_ratio)
+    if not ok:
+        notes.append(f"demographic support: {note}")
+
+    positives = frame[frame[truth] == 1]
+    missed = (positives[predicted] == 0).to_numpy()
+    is_ref = (positives[view_col] == levels[0]).to_numpy()
+    is_exp = (positives[view_col] == levels[1]).to_numpy()
+    stratum_key = np.array([
+        tuple(row) for row in positives[list(strata)].to_numpy()
+    ], dtype=object)
+    keys = list(reference.index)
+    weights = np.array([float(reference[k]) for k in keys])
+    membership = np.stack([
+        np.array([tuple(k if isinstance(k, tuple) else (k,)) == tuple(s)
+                  for s in stratum_key])
+        for k in keys
+    ]) if keys else np.zeros((0, len(missed)), dtype=bool)
+
+    def gaps(order: np.ndarray | None) -> tuple[float, float]:
+        m = missed if order is None else missed[order]
+        ref = is_ref if order is None else is_ref[order]
+        exp = is_exp if order is None else is_exp[order]
+        mem = membership if order is None else membership[:, order]
+
+        raw = _rate(m, exp) - _rate(m, ref)
+        standardised = 0.0
+        for arm, sign in ((exp, 1.0), (ref, -1.0)):
+            total = 0.0
+            for row, weight in zip(mem, weights, strict=True):
+                cell = arm & row
+                if not cell.any():
+                    return raw, float("nan")
+                total += weight * float(m[cell].mean())
+            standardised += sign * total
+        return raw, standardised
+
+    raw_point, std_point = gaps(None)
+
+    rng = np.random.default_rng(seed)
+    n = len(missed)
+    raw_draws, std_draws, delta_draws = [], [], []
+    for _ in range(replicates):
+        order = rng.integers(0, n, n)
+        r, st = gaps(order)
+        if np.isnan(r) or np.isnan(st):
+            continue
+        raw_draws.append(r)
+        std_draws.append(st)
+        delta_draws.append(r - st)
+
+    def interval(draws: list[float]) -> tuple[float, float]:
+        if len(draws) < 100:
+            return float("nan"), float("nan")
+        low, high = (1 - ci) / 2 * 100, (1 + ci) / 2 * 100
+        return float(np.percentile(draws, low)), float(np.percentile(draws, high))
+
+    raw_estimate.ci_low, raw_estimate.ci_high = interval(raw_draws)
+    delta_low, delta_high = interval(delta_draws)
+
+    standardised = StandardisedGap(
+        label=label, site=site, stratum=view_col,
+        gap_raw=raw_point, gap_standardised=std_point,
+        delta=raw_point - std_point,
+        delta_ci_low=delta_low, delta_ci_high=delta_high,
+        raw_ci=interval(raw_draws), standardised_ci=interval(std_draws),
+        positivity_ok=ok, positivity_note=note,
+        equivalence_margin=equivalence_margin,
+        usable_replicates=len(delta_draws), attempted_replicates=replicates,
+        n_a=raw_estimate.n_a, n_b=raw_estimate.n_b,
+    )
+    if len(delta_draws) < replicates:
+        notes.append(
+            f"{replicates - len(delta_draws)} of {replicates} bootstrap replicates "
+            "lost a demographic stratum in one arm and were discarded"
+        )
+    return AcquisitionAnalysis(label=label, site=site, raw=raw_estimate,
+                               standardised=standardised, support=support, notes=notes)
+
+
+# --------------------------------------------------------------------------- #
+# Interaction 
 # --------------------------------------------------------------------------- #
 
 
@@ -542,7 +891,7 @@ def interaction_model(
     positives["error"] = (positives[predicted] == 0).astype(int)
     if positives["error"].nunique() < 2:
         raise FairnessError(f"{label}: the model made no errors, or only errors")
-
+    
     cells = positives.groupby([stratum, view_col])["error"].agg(["size", "sum"])
     cells["non_events"] = cells["size"] - cells["sum"]
     empty = cells[(cells["sum"] == 0) | (cells["non_events"] == 0)]

@@ -74,7 +74,6 @@ def render_analysis_plan(
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     power_cfg = cfg.analysis["power"]
     thresh = cfg.analysis["threshold_rule"]
-    std = cfg.analysis["standardization"]
     boot = cfg.analysis["bootstrap"]
 
     sens_section = ""
@@ -105,202 +104,271 @@ Artifacts carry a stamp scoped to what they depend on, so a change to one stage 
 not orphan the stages before it: cohorts `{cfg.cohort_hash}`, folds
 `{cfg.split_hash}`, models and predictions `{cfg.model_hash}`, analysis outputs
 `{cfg.analysis_hash}`.
-{f"**Frozen configuration.** `{frozen_config_path}`" if frozen_config_path else ""}
 
-This plan is generated from the frozen configuration and the power gate's saved
-output; no value in it is transcribed by hand. It is committed and tagged before any
-model is trained, and before any predicted score exists.
+{f"**Frozen configuration.** `{frozen_config_path}`" if frozen_config_path else ""}
 
 ---
 
-## 1. Question
+## 1. The question
 
-Do radiograph acquisition pathways (AP versus PA projection) amplify, attenuate, or
-operate independently of demographic performance disparities in chest X-ray
-classifiers, and does that relationship hold across institutions?
+Among patients who have a disease, is it missed more often when the radiograph was
+taken AP rather than PA?
 
-All three outcomes are pre-specified and reportable. The study is not predicated on
-finding amplification:
+AP imaging goes to patients who cannot stand for a PA film — the acutely unwell, the
+elderly, those in intensive care. A reliability disparity along this axis therefore
+concentrates model error on the patients least able to absorb it.
 
-- **Attenuation** - the demographic gap shrinks once acquisition is standardised, so
-  part of the apparent disparity travels through the acquisition pathway.
-- **Amplification** - the gap is larger within an acquisition stratum than overall,
-  so averaging across views conceals it.
-- **Independence** - standardising acquisition leaves the gap unchanged, so the two
-  are separable bias channels and acquisition auditing must be *added* to demographic
-  auditing rather than substituted for it.
+The complication is that AP and PA patients are not the same people. They differ in
+age, sex, and clinical circumstance, so a raw AP–PA difference could simply report
+that older patients are harder to read. The study asks whether the difference
+survives making the two groups comparable on measured age and sex.
 
-## 2. Data
+**Is it the patient, or is it the X-ray?**
 
-{_table(cohort_summary, list(cohort_summary.columns))}
+### 1.1 What this is not
 
-Cohorts are built from held images: one radiograph per patient, frontal AP or PA
-only, with labels drawn from the study that produced each image. Full construction
-and exclusion counts are in the cohort flow tables stamped `{cfg.config_hash}`.
+AP/PA is treated as a **reliability** axis, not a protected attribute. Nobody holds a
+right to equal treatment across projections in the way they do across sex; the
+concern is that the resulting harm lands unevenly because of who receives which kind
+of examination.
 
-**Institutions training their own model.** {', '.join(cfg.training_sites)}
-**Sites reported descriptively.** {', '.join(cfg.analysis.get('descriptive_sites') or ['(none)'])}
+### 1.2 Relationship to the earlier design
 
-### 2.1 Design
+An earlier version of this plan made demographic disparity the outcome and acquisition
+the candidate explanation. The exposure and the adjustment variables have been
+exchanged: acquisition is now the exposure and age and sex are adjustment variables,
+and standardisation runs in the opposite direction.
 
-**Primary experiment: within-site replication.** Each institution trains and
-evaluates its own model, and the full analysis - coupling, raw gaps, within-view
-gaps, interaction, standardisation - is repeated independently at each. The claim is
-whether the acquisition-fairness relationship *replicates* across two independent
-institutions.
+**The change was made before any result under the new estimand was examined.** No
+AP–PA gap had been computed when the design was revised. The rationale was that the
+inverted question is a more literal reading of the study's title and a more
+statistically tractable one: the previous comparison split each label's positives
+into demographic × view cells of a few hundred patients, where the AP–PA comparison
+uses a label's whole positive cohort. Detectable effects fall from roughly 10
+percentage points to 3–6.
 
-Evaluating one institution's model at another would confound acquisition with
-everything else that differs between sites - scanners, case mix, prevalence,
-labelling practice - making it impossible to attribute a change to AP/PA. That
-question is asked separately.
+The demographic analysis is retained as a supplementary lane. It is no longer the
+primary claim.
 
-**Secondary experiment: cross-site transport.** Each model is then applied to the
-other institution, asking whether the relationship survives institutional shift.
-This uses the same checkpoints and adds no training.
+---
 
-A descriptive site is retained for the acquisition-coupling contrast and external
-calibration; its per-cell positive counts do not support subgroup inference, so it
-does not decide which labels are confirmatory.
+## 2. Design
 
-## 3. Acquisition coupling
+**Primary.** Train and evaluate within each institution independently, then ask
+whether the acquisition–reliability relationship appears at both.
 
-Estimated on the cohorts themselves, so it is available before the freeze.
+**What replication means here.** The claim is a consistent *direction and presence* of
+the AP–PA disparity across independently trained institutional models — not an
+identical ΔGap. Hospitals differ in AP practice, case mix, acuity and portable
+imaging, so the degree of demographic attenuation is expected to vary. Divergence in
+that degree is informative heterogeneity and is reported as such; it is not an
+automatic replication failure.
 
-{_table(coupling.round(4), ["site", "term", "odds_ratio", "ci_low", "ci_high", "p_value"])}
+**Secondary.** Apply each institution's models to the other, and to NIH. Transport
+changes patient population, equipment and labelling simultaneously, so it is
+descriptive.
 
-## 4. Labels and tiers
+**Inferential sites.** {', '.join(cfg.analysis['inferential_sites'])}
+**Descriptive sites.** {', '.join(cfg.analysis['descriptive_sites'])}
 
-### 4.1 Assignment
+NIH is retained for contrast rather than replication: its acquisition–age coupling is
+nearly flat, so it is the site where acquisition composition varies least with who the
+patient is. It contributes description only.
 
-{_table(tiers.round(4), ["label", "tier", "n_powered", "n_gating_cells", "worst_mde", "reason"])}
+NIH **does not decide which labels are confirmatory**: a site kept for contrast must
+not demote a label that is powered where the inferential claims are made.
 
-- **Primary ({len(primary)}).** {', '.join(primary)} - Holm-corrected family.
-- **Exploratory ({len(exploratory)}).** {', '.join(exploratory) or '(none)'} -
-  Benjamini-Hochberg, reported as exploratory.
-- **Descriptive ({len(descriptive)}).** {', '.join(descriptive) or '(none)'} -
-  counts and rates only.
+### 2.1 Cohorts
 
-### 4.2 How tiers were decided
+{_table(cohort_summary, ['site', 'patients', 'ap_share', 'female_share'])}
 
-A cell is *powered* when it can detect a gap of at least
-{power_cfg['meaningful_effect']:.0%} at {power_cfg['target_power']:.0%} power and
-alpha {power_cfg['alpha']}. Power was estimated by simulating the comparison
-{power_cfg['simulation_replicates']:,} times at the observed cell sizes, assuming a
+### 2.2 Model
+
+{cfg.model['architecture']}, {cfg.model['pretrained']}-initialised, at
+{cfg.model['image_size']}px. Trained independently at each inferential site. Selection
+is on validation {cfg.model['early_stopping']['monitor']} — never on a fairness or
+reliability metric, which would tune the model toward the quantity under study.
+
+Horizontal flip is excluded from augmentation: it reverses laterality, and acquisition
+geometry is the exposure.
+
+### 2.3 Splits
+
+{cfg.n_folds}-fold cross-validation, stratified on {', '.join(cfg.stratify_by)},
+seed {cfg.splits['seed']}. Validation is drawn from the development folds at
+{cfg.val_fraction:.0%}, stratified on {', '.join(cfg.val_stratify_by)}. Every patient
+receives exactly one out-of-fold prediction, from a model that did not train on them.
+
+---
+
+## 3. Estimands
+
+### 3.1 Stage one — the raw gap
+
+For each label and site, among disease-positive patients:
+
+    Gap_raw = FNR_AP − FNR_PA
+
+A positive value means disease is missed more often on AP films.
+
+### 3.2 Stage two — is it the patients?
+
+Both acquisition arms are reweighted to the site's own demographic distribution over
+{' × '.join(cfg.analysis['positivity']['strata'])}, taken from its disease-positive
+patients pooled across views. The gap is recomputed under that common distribution:
+
+    ΔGap = Gap_raw − Gap_standardised
+
+| ΔGap | outcome | reading |
+|---|---|---|
+| > 0 | `demographic_attenuation` | shrinks once arms carry the same age and sex |
+| ≈ 0 | `demographically_robust` | persists after demographic standardisation |
+| < 0 | `demographic_masking` | the demographic mixture concealed a larger disparity |
+
+All three are pre-specified and publishable. None is the hoped-for result.
+
+**The names claim only what the adjustment supports.** Only *measured* age and sex are
+standardised, so an attenuating gap shows that measured demographic composition
+explains part of it — not that "the patient" explains it. A persisting gap is
+demographically robust, which is a weaker statement than acquisition-caused. Results
+are reported as *acquisition-associated* throughout.
+
+Independence is concluded only when the entire interval falls within
+±{cfg.analysis['outcomes']['independence_margin']}. An interval merely covering zero
+shows that a shift was not detected, which is compatible with a substantial one the
+study lacked power to find; those are reported as **inconclusive**, a distinct finding.
+
+### 3.3 Stage three — replication
+
+The whole sequence is repeated independently at each inferential site. Agreement in
+the *direction and presence* of the disparity is the claim; the magnitude of
+demographic attenuation may legitimately differ between institutions, and that
+difference is reported rather than treated as failure.
+
+### 3.4 What standardisation cannot establish
+
+Direct standardisation reweights observed rates; it is not a causal analysis. A ΔGap
+of +0.05 means the disparity is five points smaller once both arms carry the same
+demographic distribution — **not** that acquisition causes five points of it.
+
+A surviving gap does not establish that projection is the cause. AP imaging also marks
+illness severity, portable equipment, supine positioning, device presence and care
+setting, none of which are measured here. The defensible statement is that model
+reliability varies systematically across acquisition conditions beyond what measured
+age and sex explain, and that the resulting errors fall disproportionately on patients
+who undergo AP imaging.
+
+---
+
+## 4. The power gate
+
+Precision is governed by the number of disease-positive patients in each acquisition
+arm, not by cohort size. A label is **primary** only if both inferential sites can
+detect a gap of {power_cfg['meaningful_effect']:.0%} at
+{power_cfg['target_power']:.0%} power and α = {power_cfg['alpha']}, assuming a
 baseline false-negative rate of {power_cfg['assumed_baseline_fnr']:.0%}.
 
-The baseline is an assumption, not an estimate: estimating it would require the
-trained model, which does not exist at gate time.
+**Why {power_cfg['meaningful_effect']:.0%}.** At the assumed baseline, a gap of that
+size is roughly one additional missed diagnosis per
+{int(round(1 / power_cfg['meaningful_effect']))} diseased patients in the
+disadvantaged arm. The value was set after computing the achievable precision under
+this estimand and before any AP–PA gap was examined; it is reported across the grid
+{power_cfg.get('meaningful_effect_sensitivity', [])} so a reader can see which labels
+enter at other thresholds.
 
-### 4.3 Contrasts
+**What the gate powers.** The *raw* gap only. Whether a label supports the
+standardised comparison depends on how the demographic strata are filled within each
+arm, which is checked separately (§5).
 
-- **Sex.** Female versus Male.
-- **Age.** Under {cfg.primary_age_threshold} versus {cfg.primary_age_threshold} and
-  over - a fixed clinical cut-point, not a quantile of these cohorts. The four age
-  bands are used for description only. Contrasting the extreme bands was rejected:
-  extremes maximise any monotone difference while sitting in the thinnest cells, and
-  answer a narrower question than whether performance varies systematically with age.
+### 4.1 Tier assignment
 
-Underpowered labels are handled by the pre-specified ladder
-({' -> '.join(power_cfg['coarsening_ladder'])}). Age pooling is deliberately not a
-rung: the contrast is already a fixed clinical threshold, and a data-derived split
-would make it depend on the cohorts.
+**Primary ({len(primary)}).** {', '.join(primary) if primary else '_none_'}
+**Exploratory ({len(exploratory)}).** {', '.join(exploratory) if exploratory else '_none_'}
+**Descriptive ({len(descriptive)}).** {', '.join(descriptive) if descriptive else '_none_'}
+
+{_table(tiers, ['label', 'tier', 'reason'])}
+
+### 4.2 Acquisition–demographic coupling
+
+The exposure is not randomly assigned. This is how far it varies with who the patient
+is, and therefore how much work standardisation has to do.
+
+{_table(coupling, ['site', 'term', 'odds_ratio', 'ci_low', 'ci_high', 'p_value'])}
 {sens_section}
-## 5. Model and evaluation
+---
 
-- **Architecture.** {cfg.model['architecture']}, {cfg.model['image_size']}px,
-  seeds {cfg.model['seeds']}.
-- **Training source.** {cfg.model['primary_source']}; all other sites held out entirely.
-- **Model selection.** Early stopping on `{cfg.model['early_stopping']['monitor']}` -
-  never on a fairness metric, which would contaminate the question being asked.
-- **Evaluation protocol.** {cfg.n_folds}-fold cross-validation, assigned per patient
-  with seed {cfg.splits['seed']} and stratified on {', '.join(cfg.stratify_by)}.
-  Each outer fold reserves 20% for test; the remaining 80% is the development set,
-  from which {cfg.val_fraction:.0%} is drawn - stratified, and strictly within the
-  development folds - for early stopping, calibration, and threshold selection. The
-  rest trains. Every fairness estimate is pooled over out-of-fold predictions, so it
-  uses the full cohort's positives while no prediction comes from a model that
-  trained on that patient.
+## 5. Positivity
 
-  The validation split is stratified on {', '.join(cfg.val_stratify_by)} - coarser
-  than the folds themselves. The folds carry the fairness estimates and so balance
-  acquisition, demographics and case mix alike; validation only selects a stopping
-  epoch and an operating threshold, which needs acquisition and demographic balance
-  but not pathology balance, and a finer partition fragments into strata too small to
-  allocate.
+Standardisation is only meaningful where both acquisition arms contain patients in
+every demographic stratum. Three conditions, checked per label and site:
 
-  Strata smaller than {cfg.min_val_stratum} patients contribute no validation
-  patients, and the count of such strata is reported: at {cfg.val_fraction:.0%} a
-  stratum of three rounds to zero, and rounding should not decide that silently. The
-  allocator then enforces the exact total - {cfg.val_fraction:.0%} of the development
-  set - distributing any shortfall over the eligible strata, and raising rather than
-  returning a smaller set if they cannot supply it.
+- at least {cfg.analysis['positivity']['min_positives_per_cell']} disease-positive
+  patients per arm × stratum
+- no stratum's weight multiplied by more than
+  {cfg.analysis['positivity']['max_reweight_ratio']}×
+- no stratum's share moved by more than
+  {cfg.analysis['positivity']['max_reweight_distance']} in absolute terms
 
-  After the {cfg.n_folds} models are trained, their test predictions are concatenated
-  into a single out-of-fold table in which every patient appears exactly once,
-  predicted by the model that did not train on them. Coverage, uniqueness, and
-  fold-provenance are verified rather than assumed. All reported quantities - AUROC,
-  AUPRC, FNR and FPR, demographic gaps, view-stratified gaps, acquisition-standardised
-  disparities, interactions, and bootstrap intervals - are computed from that table.
+The power gate cannot see these: an arm of three thousand positives can still hold
+four patients in one stratum. Analyses that fail are reported with the flag rather
+than silently standardised.
 
-  Validation is drawn inside the development set rather than taking a whole fold:
-  spending a fold would leave 60% for training instead of roughly 68%, and validation
-  needs far fewer patients than training does. It never overlaps the test fold, or the
-  operating threshold would be tuned on the patients it is later judged against.
+---
 
-  A single held-out test set was rejected on power grounds, not convenience: holding
-  out 15% leaves roughly a seventh of the positives in each demographic x view cell,
-  which turns a six-point detectable gap into a fourteen-point one and would have
-  left the primary family underpowered for the analysis it was selected for.
+## 6. Inference
 
-  Prevalence is never engineered. Folds are balanced on case mix, but the positive
-  rate is left exactly as observed - oversampling would make the false-negative rates
-  uninterpretable.
+**Threshold.** {thresh['primary']} at
+{thresh['fixed_sensitivity_target']:.0%} sensitivity, chosen on each fold's validation
+predictions and frozen before its test patients are scored.
+{thresh['sensitivity_rule']} is reported as a sensitivity analysis.
 
-## 6. Endpoints and inference
+**Calibration.** {cfg.analysis['calibration']['primary']}, fitted per fold on
+validation data. The {cfg.analysis['calibration']['primary_arm']} arm is primary;
+{cfg.analysis['calibration']['secondary_arm']}-conditional is a secondary intervention
+analysis, so the phenomenon is measured before it is corrected.
 
-- **Primary endpoint.** {cfg.analysis['primary_endpoint']} - the difference in
-  false-negative rate between demographic groups, within an acquisition stratum.
-- **Secondary.** {', '.join(cfg.analysis['secondary_endpoints'])}.
-- **Operating threshold.** {thresh['primary']} at
-  {thresh['fixed_sensitivity_target']:.0%} sensitivity, chosen on source validation
-  data and then frozen; {thresh['sensitivity_rule']} reported as a sensitivity
-  analysis.
-- **Standardisation.** Acquisition-standardised gaps use a fixed
-  {std['reference_mix']} reference mixture, applied to {', '.join(std['applies_to'])}
-  only. Rate metrics decompose linearly over strata; AUROC and AUPRC do not, so they
-  are reported within stratum and never standardised.
-- **Uncertainty.** {boot['replicates']:,} {boot['method']} replicates,
-  {boot['ci']:.0%} intervals.
-- **Multiplicity.** {cfg.analysis['multiple_comparisons']['primary_family']} within
-  the primary family; {cfg.analysis['multiple_comparisons']['exploratory_family']}
-  for exploratory labels.
+**Uncertainty.** {boot['replicates']:,} {boot['method'].replace('_', ' ')} replicates,
+{boot['ci']:.0%} intervals. A single resample serves the raw and standardised gaps so
+their correlation reaches the interval on ΔGap; estimating them independently would
+overstate its width.
 
-## 7. Pre-specified sensitivity analyses
+**Multiplicity.** {cfg.analysis['multiple_comparisons']['primary_family']} across the
+primary family; {cfg.analysis['multiple_comparisons']['exploratory_family']} across
+the exploratory family, reported separately and as exploratory.
 
-- Uncertain labels treated as negative (`u_zeros`) rather than missing.
-- Youden threshold in place of fixed sensitivity.
-- Standardisation against the pooled source-validation view mixture.
-- Global versus view-conditional calibration.
+---
+
+## 7. Supplementary analyses
+
+Retained but not primary, and not corrected within the primary family:
+
+- demographic false-negative gaps by sex and age, the previous design's endpoint
+- demographic × view interaction models
+- calibration by acquisition view
+- cross-site transport
+
+---
 
 ## 8. What this freeze does and does not guarantee
 
-It fixes the analysis choices listed above: the label tiers, the contrasts, the
-endpoints, the thresholds, and the correction procedures. Any departure from them
-will be reported as a departure.
+**It fixes** which labels carry confirmatory claims, the estimand, the threshold and
+calibration rules, the standardisation reference, and the correction procedures. A gap
+found in an exploratory label cannot later be presented as though it had been the
+target.
 
-**What standardisation does not establish.** Direct standardisation reweights
-observed rates; it is not a causal analysis. A ΔGap of +0.05 means the disparity is
-five points smaller once both groups carry the same AP/PA mixture - not that
-acquisition *causes* five points of it. Establishing mediation would require AP/PA to
-be the pathway rather than a marker of one, and the variables driving both acquisition
-and model performance (disease severity, ICU status, portable equipment, positioning,
-exposure, device presence) are unmeasured here. Results are reported as associations
-throughout.
+**It does not make the study assumption-free.**
 
-It does not make the study assumption-free. The baseline false-negative rate is
-assumed; labels are derived from radiology reports and inherit their omissions;
-"No Finding" means no pathology was reported, not a radiograph verified normal; and
-the two inferential sites use different labellers, which is a source of cross-site
-difference that acquisition standardisation does not address. These are stated in the
-manuscript's limitations rather than resolved here.
+- The baseline false-negative rate is assumed, not known; the tier assignment is
+  reported across a grid of plausible values.
+- Labels are derived from radiology reports, not from image review. A missed finding
+  is a finding the report did not mention.
+- The two inferential sites use different labellers, so label meaning is not identical
+  across them.
+- `No Finding` is derived rather than labeller-supplied, and means *no pathology
+  reported positive* rather than *radiographically normal*.
+- Confounding by indication is the central limitation. AP imaging marks clinical
+  circumstances that age and sex do not capture, and no adjustment here can remove
+  them.
+- The operating point is chosen for sensitivity, not deployability; specificity at
+  that threshold is poor for several labels.
 """

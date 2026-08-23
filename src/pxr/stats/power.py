@@ -11,6 +11,8 @@ __all__ = [
     "CellPower",
     "DEFAULT_AGE_THRESHOLD",
     "DEFAULT_CONTRASTS",
+    "DEFAULT_EXPOSURE",
+    "DEFAULT_EXPOSURE_LEVELS",
     "add_age_group",
     "simulate_power",
     "closed_form_power",
@@ -31,6 +33,9 @@ DEFAULT_CONTRASTS: dict[str, tuple[str, str]] = {
     "sex": ("Female", "Male"),
     "age_group": ("<65", ">=65"),
 }
+
+DEFAULT_EXPOSURE = "view"
+DEFAULT_EXPOSURE_LEVELS: tuple[str, str] = ("PA", "AP")
 
 
 def add_age_group(
@@ -178,9 +183,10 @@ def minimum_detectable_effect(
     Returns
     -------
     float
-        The minimum detectable difference expressed as a proportion (0.05 = 5
-        points), or ``nan`` when no difference within the feasible range reaches the
-        target - meaning the cell cannot support the comparison at all.
+        The minimum detectable difference in percentage points expressed as a
+        proportion (0.05 = 5 points), or ``nan`` when no difference within the
+        feasible range reaches the target - meaning the cell cannot support the
+        comparison at all.
 
     Examples
     --------
@@ -231,44 +237,60 @@ def cell_positive_counts(
     labels: list[str],
     *,
     site: str | None = None,
-    contrasts: dict[str, tuple[str, str]] | None = None,
+    exposure: str = "view",
+    exposure_levels: tuple[str, str] = ("PA", "AP"),
+    adjust_for: list[str] | None = None,
     age_threshold: int | None = None,
 ) -> pd.DataFrame:
-    """Positive-patient counts for each inferential cell and its contrast.
+    """Positive-patient counts for each inferential cell.
 
-    One row per site x label x view x stratum, carrying the positive count for each
-    side of the pre-specified contrast. These counts - not cohort size - determine
-    what the comparison can detect.
+    One row per site x label, carrying the positive count in each arm of the
+    acquisition contrast. These counts - not cohort size - determine what the
+    comparison can detect.
+
+    Why this is now one row per label rather than one per demographic subgroup: the
+    exposure is acquisition, so the comparison uses a label's *whole* positive cohort
+    split by view. The previous design compared demographic groups inside each view,
+    which fragmented the same patients into cells of a few hundred and made the gate
+    the binding constraint on the study. Age and sex enter as adjustment variables,
+    and their distribution across the two arms is reported so a reader can see how far
+    standardisation has to reach - but they no longer define separate cells.
     """
-    contrasts = contrasts or DEFAULT_CONTRASTS
-    if "view" not in cohort.columns:
-        raise PowerError("cohort has no 'view' column")
-    if "age_group" in contrasts and "age_group" not in cohort.columns:
+    if exposure not in cohort.columns:
+        raise PowerError(f"cohort has no {exposure!r} column")
+    adjust_for = adjust_for or []
+    if "age_group" in adjust_for and "age_group" not in cohort.columns:
         cohort = add_age_group(cohort, age_threshold or DEFAULT_AGE_THRESHOLD)
     site = site or (cohort["site"].iloc[0] if "site" in cohort.columns and len(cohort) else None)
 
+    level_a, level_b = exposure_levels
     rows: list[dict] = []
     for label in labels:
         if label not in cohort.columns:
             continue
         positives = cohort[cohort[label] == 1]
-        for view in sorted(cohort["view"].dropna().unique()):
-            in_view = positives[positives["view"] == view]
-            for stratum, (level_a, level_b) in contrasts.items():
-                if stratum not in cohort.columns:
-                    continue
-                rows.append(
-                    {
-                        "site": site,
-                        "label": label,
-                        "view": view,
-                        "stratum": stratum,
-                        "level_a": level_a,
-                        "level_b": level_b,
-                        "n_a": int((in_view[stratum] == level_a).sum()),
-                        "n_b": int((in_view[stratum] == level_b).sum()),
-                    }
-                )
+        arm_a = positives[positives[exposure] == level_a]
+        arm_b = positives[positives[exposure] == level_b]
+
+        row = {
+            "site": site,
+            "label": label,
+            "stratum": exposure,
+            "level_a": level_a,
+            "level_b": level_b,
+            "n_a": len(arm_a),
+            "n_b": len(arm_b),
+        }
+        
+        for column in adjust_for:
+            if column not in positives.columns:
+                continue
+            for level in sorted(positives[column].dropna().unique()):
+                share_a = float((arm_a[column] == level).mean()) if len(arm_a) else float("nan")
+                share_b = float((arm_b[column] == level).mean()) if len(arm_b) else float("nan")
+                row[f"{column}={level}_in_{level_a}"] = round(share_a, 4)
+                row[f"{column}={level}_in_{level_b}"] = round(share_b, 4)
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -327,54 +349,58 @@ def apply_coarsening_ladder(
     labels: list[str],
     ladder: list[str],
     *,
+    exposure: str = "view",
+    exposure_levels: tuple[str, str] = ("PA", "AP"),
+    adjust_for: list[str] | None = None,
     age_threshold: int | None = None,
     inferential_sites: list[str] | None = None,
     **evaluate_kwargs,
 ) -> tuple[pd.DataFrame, dict[str, str]]:
-    """Work down the pre-specified ladder until each label's cells are powered.
+    """Work down the pre-specified ladder until each label's comparison is powered.
 
-    The ladder has two rungs:
+    Two rungs remain:
 
     ``demote_label_to_exploratory``
         Keep the label but move it out of the primary corrected family.
     ``report_descriptively_only``
         Report counts and rates without inferential claims.
 
-    ``inferential_sites`` restricts which sites can trigger a rung, for the same
-    reason it restricts :func:`assign_tiers`: a site retained for description must
-    not demote a label that is powered where the inferential claims are made.
+    ``inferential_sites`` restricts which sites can trigger a rung: a site retained
+    for description must not demote a label that is powered where the inferential
+    claims are made.
 
-    An earlier design pooled the age bands at the *observed pooled median* when a
-    label was underpowered. That rung has been removed on two grounds: the primary
-    age contrast is now a fixed clinical threshold, so there is no coarser age split
-    to retreat to; and a median taken from the cohorts would make the contrast
-    depend on the data, which is precisely the data-dependent choice preregistration
-    exists to prevent.
+    The ladder is shorter than it was. Under the previous design it also pooled age
+    bands, because the comparison ran inside demographic x view cells that could be
+    coarsened. The exposure is now acquisition and the comparison uses a label's whole
+    positive cohort, so there is no finer stratification left to collapse - a label is
+    either powered for its AP-PA contrast or it is not. Age and sex enter as
+    adjustment variables and no longer define cells that could be merged.
 
     Returns
     -------
     (table, applied)
-        The evaluated cell table and which rung each label ended on.
+        The evaluated table and which rung each label ended on.
     """
     known = {"demote_label_to_exploratory", "report_descriptively_only"}
     unknown = [rung for rung in ladder if rung not in known]
     if unknown:
         raise PowerError(
             f"unknown coarsening rung(s): {unknown}; expected {sorted(known)}. "
-            "Age pooling is no longer a rung: the primary age contrast is already a "
-            "fixed clinical threshold, so there is no coarser age split to fall back "
-            "on, and a data-derived one would break preregistration."
+            "Stratum pooling is no longer a rung: the AP-PA comparison already uses "
+            "each label's whole positive cohort, so there is nothing coarser to "
+            "retreat to."
         )
 
     counts = pd.concat(
-        [cell_positive_counts(df, labels, site=site, age_threshold=age_threshold)
+        [cell_positive_counts(df, labels, site=site, exposure=exposure,
+                              exposure_levels=exposure_levels, adjust_for=adjust_for,
+                              age_threshold=age_threshold)
          for site, df in cohorts.items()],
         ignore_index=True,
     )
     table = evaluate_cells(counts, **evaluate_kwargs)
     applied = {label: "none" for label in labels}
 
-    
     gating = table
     if inferential_sites is not None:
         gating = table[table["site"].isin(inferential_sites)]
@@ -449,10 +475,9 @@ def assign_tiers(
         cells = gating[gating["label"] == label]
         all_cells = table[table["label"] == label]
         if cells.empty:
-            rows.append({"label": label, "n_cells": 0, "n_gating_cells": 0, "n_powered": 0,
-                         "sites_powered": 0, "worst_mde": float("nan"),
-                         "median_mde": float("nan"), "tier": "descriptive",
-                         "reason": "no cells"})
+            rows.append({"label": label, "n_cells": 0, "n_powered": 0, "sites_powered": 0,
+                         "worst_mde": float("nan"), "median_mde": float("nan"),
+                         "tier": "descriptive", "reason": "no cells"})
             continue
 
         powered = cells["powered"]
