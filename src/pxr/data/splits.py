@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import numpy as np
 import pandas as pd
 
@@ -16,18 +18,123 @@ __all__ = [
     "fold_balance_report",
     "cell_balance_report",
     "assemble_out_of_fold",
+    "split_fingerprint",
+    "membership_fingerprint",
+    "SplitFingerprintError",
 ]
 
 DEFAULT_N_FOLDS = 5
 
 DEFAULT_VAL_FRACTION = 0.15
 
-#: Fold label for a site that is never trained on.
 EXTERNAL_FOLD = -1
 
 
 class SplitError(ValueError):
     """Raised when folds cannot be assigned or fail their invariants."""
+
+
+class SplitFingerprintError(SplitError):
+    """Raised when an artifact was produced under a different patient partition.
+
+    Kept distinct from :class:`SplitError` because the remedy differs: a fingerprint
+    mismatch means the artifact is stale, not that the split is malformed.
+    """
+
+
+def split_fingerprint(
+    cohort: pd.DataFrame, *, site: str | None = None, id_col: str = "patient_id"
+) -> str:
+    """Digest of the exact patient-to-fold mapping.
+
+    Every artifact derived from a partition carries this, and loading asserts it
+    matches the partition in hand. Without it a checkpoint is only identified by site
+    and fold, so a model trained under one assignment can be silently evaluated under
+    another - which is precisely what happened here: a cohort rebuild reordered rows,
+    every patient moved fold, and the balance, coverage and out-of-fold checks all
+    still passed because each compared the predictions against the *new* assignment
+    rather than the one training had used.
+
+    The digest is over the sorted ``(patient_id, fold)`` pairs, so it depends on who
+    is in which fold and on nothing else. Row order, column order and any unrelated
+    cohort column leave it unchanged; moving a single patient between folds changes
+    it.
+
+    ``site`` is included in the digest, and is read from the cohort's ``site`` column
+    when not supplied. Patient identifiers are only unique within an institution -
+    CheXpert's ``patient00003`` and a MIMIC subject id could in principle collide
+    across a rename or a schema change - so a fingerprint that omitted the site could
+    declare two different institutions' partitions identical.
+    """
+    if id_col not in cohort.columns:
+        raise SplitError(f"cohort has no '{id_col}' column to fingerprint")
+    if "fold" not in cohort.columns:
+        raise SplitError("cohort has no 'fold' column; call assign_folds first")
+
+    site = _resolve_site(cohort, site)
+    pairs = (
+        cohort[[id_col, "fold"]]
+        .astype({id_col: str, "fold": int})
+        .sort_values([id_col])
+        .itertuples(index=False, name=None)
+    )
+    joined = f"site={site}\n" + "\n".join(f"{pid}:{fold}" for pid, fold in pairs)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_site(cohort: pd.DataFrame, site: str | None) -> str:
+    """The site a fingerprint belongs to, from the argument or the cohort."""
+    if site is not None:
+        return str(site)
+    if "site" in cohort.columns and len(cohort):
+        values = cohort["site"].dropna().unique()
+        if len(values) == 1:
+            return str(values[0])
+        raise SplitError(
+            f"cohort spans {len(values)} sites {sorted(map(str, values))[:3]}; "
+            "fingerprint one site at a time or pass site= explicitly"
+        )
+    raise SplitError(
+        "cannot determine the site: the cohort has no 'site' column and none was "
+        "given. Patient identifiers are unique only within an institution, so an "
+        "unscoped fingerprint could equate two different partitions."
+    )
+
+
+def membership_fingerprint(
+    role: pd.Series,
+    cohort: pd.DataFrame,
+    *,
+    fold: int | None = None,
+    site: str | None = None,
+    id_col: str = "patient_id",
+) -> str:
+    """Digest of one fold's train/val/test assignment.
+
+    Stricter than :func:`split_fingerprint`, which fixes only the outer folds. The
+    validation split is drawn from the development folds at training time, so two
+    runs can agree on every fold while disagreeing on which patients were used to
+    choose the stopping epoch and the operating threshold. A checkpoint carries this
+    as well, so a mismatch is caught before its scores are trusted.
+
+    ``site`` and ``fold`` enter the digest for the same reason they do in
+    :func:`split_fingerprint`: a membership fingerprint identifies one fold at one
+    institution, and two of them should never compare equal by coincidence.
+    """
+    if len(role) != len(cohort):
+        raise SplitError(
+            f"role has {len(role)} entries but the cohort has {len(cohort)}; they "
+            "must describe the same patients"
+        )
+    site = _resolve_site(cohort, site)
+    frame = pd.DataFrame({
+        id_col: cohort[id_col].astype(str).to_numpy(),
+        "role": pd.Series(role).astype(str).to_numpy(),
+    }).sort_values(id_col)
+    header = f"site={site}\nfold={'any' if fold is None else int(fold)}\n"
+    joined = header + "\n".join(f"{pid}:{r}" for pid, r in
+                                frame.itertuples(index=False, name=None))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
 
 
 def assign_folds(
@@ -107,13 +214,13 @@ def assign_folds(
     rng = np.random.default_rng(seed)
     folds = pd.Series(index=out.index, dtype="int64")
     for _, block in out.groupby(stratify_by, observed=True, dropna=False):
+        block = block.sort_values("patient_id")
         order = rng.permutation(len(block))
         offset = int(rng.integers(n_folds))   # see Notes: prevents remainder skew
         folds.loc[block.index[order]] = (np.arange(len(block)) + offset) % n_folds
 
     out["fold"] = folds.astype(int)
     return out
-
 
 DEFAULT_MIN_VAL_STRATUM = 7
 
@@ -269,7 +376,7 @@ def fold_membership(
     role[is_test] = "test"
 
     development = cohort.loc[~is_test]
-    if development.empty:  # pragma: no cover - defensive
+    if development.empty:  
         raise SplitError(f"fold {fold} leaves no development data")
 
     if val_stratify_by is None:
@@ -279,7 +386,7 @@ def fold_membership(
         development, stratify_by=val_stratify_by, val_fraction=val_fraction,
         min_stratum_size=min_val_stratum,
     )
-
+   
     allocation = dict(zip(plan["stratum"], plan["n_val"], strict=True))
 
     rng = np.random.default_rng(seed + fold)
@@ -294,6 +401,8 @@ def fold_membership(
         n_val = int(allocation.get(key, 0))
         if n_val == 0:
             continue
+        
+        block = block.sort_values("patient_id")
         chosen = rng.permutation(len(block))[:n_val]
         role[block.index[chosen]] = "val"
 
@@ -430,6 +539,7 @@ def assemble_out_of_fold(
     fold_predictions: dict[int, pd.DataFrame],
     cohort: pd.DataFrame,
     *,
+    expected_fingerprint: str,
     n_folds: int = DEFAULT_N_FOLDS,
     id_col: str = "patient_id",
 ) -> pd.DataFrame:
@@ -447,6 +557,23 @@ def assemble_out_of_fold(
     cohort
         The fold-assigned cohort, used to check coverage and to confirm each
         prediction came from the fold that held that patient out.
+    expected_fingerprint
+        The split fingerprint the *models* were trained under. Required, and
+        deliberately so.
+
+        Every other check here is self-referential: each confirms the predictions are
+        consistent with the partition passed in, not that the models were trained
+        under that partition. A cohort rebuild that moved every patient to a different
+        fold satisfies all of them - coverage complete, no duplicates, each prediction
+        from the fold that now holds that patient out - while the models had in fact
+        trained on the patients they were being scored against. That is not a
+        hypothetical: it happened, and it survived precisely because this check could
+        be omitted.
+
+        Take it from the checkpoints, not from the cohort in hand. Reading it from the
+        cohort would compare the partition against itself and assert nothing;
+        ``CheckpointProvenance.split_fingerprint`` is the value that means something,
+        because it records what the models actually saw.
 
     Returns
     -------
@@ -461,7 +588,27 @@ def assemble_out_of_fold(
     SplitError
         If a patient appears twice, is missing, or was predicted by a model that
         trained on them.
+    SplitFingerprintError
+        If the cohort's partition differs from the one the models were trained under.
     """
+    if not expected_fingerprint:
+        raise SplitFingerprintError(
+            "expected_fingerprint is required: without it this function can only "
+            "confirm the predictions are self-consistent, which they would be even "
+            "if every model had trained on the patients it is now scoring. Pass the "
+            "fingerprint recorded on the checkpoints."
+        )
+
+    actual = split_fingerprint(cohort, id_col=id_col)
+    if actual != expected_fingerprint:
+        raise SplitFingerprintError(
+            f"the cohort's patient-to-fold mapping ({actual}) is not the one the "
+            f"models were trained under ({expected_fingerprint}). These predictions "
+            "are not out-of-fold: some patients were in the training set of the model "
+            "that scored them. Retrain, or restore the partition the checkpoints were "
+            "built on."
+        )
+
     missing_folds = sorted(set(range(n_folds)) - set(fold_predictions))
     if missing_folds:
         raise SplitError(f"no predictions for fold(s) {missing_folds}")

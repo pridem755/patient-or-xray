@@ -8,12 +8,15 @@ from pxr.data.splits import (
     DEFAULT_MIN_VAL_STRATUM,
     EXTERNAL_FOLD,
     SplitError,
+    SplitFingerprintError,
     assemble_out_of_fold,
     assign_folds,
     cell_balance_report,
     fold_balance_report,
     fold_membership,
+    membership_fingerprint,
     plan_validation_allocation,
+    split_fingerprint,
     validate_folds,
 )
 
@@ -334,47 +337,47 @@ class TestOutOfFoldAssembly:
             })
             for k in range(5)
         }
-        return cohort, preds
+        return cohort, preds, split_fingerprint(cohort)
 
     def test_pooled_table_covers_every_patient_exactly_once(self):
-        cohort, preds = self._setup()
-        pooled = assemble_out_of_fold(preds, cohort)
+        cohort, preds, fp = self._setup()
+        pooled = assemble_out_of_fold(preds, cohort, expected_fingerprint=fp)
         assert len(pooled) == len(cohort)
         assert not pooled["patient_id"].duplicated().any()
         assert set(pooled["patient_id"]) == set(cohort["patient_id"])
 
     def test_each_prediction_records_its_fold(self):
-        cohort, preds = self._setup()
-        pooled = assemble_out_of_fold(preds, cohort)
+        cohort, preds, fp = self._setup()
+        pooled = assemble_out_of_fold(preds, cohort, expected_fingerprint=fp)
         assigned = cohort.set_index("patient_id")["fold"]
         assert (pooled["patient_id"].map(assigned) == pooled["fold"]).all()
 
     def test_duplicate_prediction_raises(self):
-        cohort, preds = self._setup()
+        cohort, preds, fp = self._setup()
         preds[1] = pd.concat([preds[1], preds[0].iloc[[0]]], ignore_index=True)
         with pytest.raises(SplitError, match="more than once"):
-            assemble_out_of_fold(preds, cohort)
+            assemble_out_of_fold(preds, cohort, expected_fingerprint=fp)
 
     def test_missing_patient_raises(self):
         """A silently excluded patient would bias every estimate that follows."""
-        cohort, preds = self._setup()
+        cohort, preds, fp = self._setup()
         preds[2] = preds[2].iloc[1:]
         with pytest.raises(SplitError, match="no prediction"):
-            assemble_out_of_fold(preds, cohort)
+            assemble_out_of_fold(preds, cohort, expected_fingerprint=fp)
 
     def test_prediction_from_the_wrong_fold_raises(self):
-        cohort, preds = self._setup()
+        cohort, preds, fp = self._setup()
         swapped = preds[0].copy()
         preds[0] = preds[1].copy()
         preds[1] = swapped
         with pytest.raises(SplitError, match="did not hold that patient out"):
-            assemble_out_of_fold(preds, cohort)
+            assemble_out_of_fold(preds, cohort, expected_fingerprint=fp)
 
     def test_missing_fold_raises(self):
-        cohort, preds = self._setup()
+        cohort, preds, fp = self._setup()
         del preds[3]
         with pytest.raises(SplitError, match="no predictions for fold"):
-            assemble_out_of_fold(preds, cohort)
+            assemble_out_of_fold(preds, cohort, expected_fingerprint=fp)
 
 
 class TestAllocationIsEnforced:
@@ -445,3 +448,311 @@ class TestValidationStratification:
         for k in range(5):
             role = fold_membership(k, cohort, stratify_by=["view", "sex", "Cardiomegaly"])
             assert abs((role == "val").mean() - 0.12) < 0.02
+
+
+class TestAssignmentDependsOnPatientNotPosition:
+    """Rebuilding a cohort must not reassign anyone.
+
+    Fold assignment once permuted *positions* within each stratum, so a patient's
+    fold depended on where they happened to sit in the table. Rebuilding the cohort -
+    which can legitimately reorder rows - then silently reassigned every patient, and
+    models were evaluated on patients they had trained on. Every count still looked
+    correct, so nothing caught it: fold sizes stayed balanced, coverage stayed
+    complete, and the out-of-fold check compared the predictions against the *new*
+    assignment rather than the one training used.
+    """
+
+    def _cohort(self, n=4000, seed=0):
+        rng = np.random.default_rng(seed)
+        return pd.DataFrame({
+            "patient_id": [f"p{i:05d}" for i in range(n)],
+            "site": "mimic-cxr",
+            "view": rng.choice(["AP", "PA"], n),
+            "sex": rng.choice(["Female", "Male"], n),
+            "age_bin": rng.choice(["18-39", "40-59", "60-79", "80+"], n),
+            "Cardiomegaly": rng.binomial(1, 0.3, n).astype(float),
+        })
+
+    STRATIFY = ["view", "sex", "Cardiomegaly"]
+
+    def test_fold_survives_a_row_reorder(self):
+        cohort = self._cohort()
+        shuffled = cohort.sample(frac=1, random_state=7).reset_index(drop=True)
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(shuffled, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        merged = a[["patient_id", "fold"]].merge(
+            b[["patient_id", "fold"]], on="patient_id", suffixes=("_a", "_b"))
+        assert (merged.fold_a == merged.fold_b).all()
+
+    @pytest.mark.parametrize("fold", range(5))
+    def test_role_survives_a_row_reorder(self, fold):
+        """Checked for every outer fold: one fold agreeing proves little."""
+        cohort = self._cohort()
+        shuffled = cohort.sample(frac=1, random_state=11).reset_index(drop=True)
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(shuffled, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        role_a = fold_membership(fold, a, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        role_b = fold_membership(fold, b, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        merged = (a.assign(role=role_a.to_numpy())[["patient_id", "role"]]
+                  .merge(b.assign(role=role_b.to_numpy())[["patient_id", "role"]],
+                         on="patient_id", suffixes=("_a", "_b")))
+        assert (merged.role_a == merged.role_b).all()
+
+    @pytest.mark.parametrize("fold", range(5))
+    def test_membership_fingerprint_survives_a_reorder_for_every_fold(self, fold):
+        cohort = self._cohort()
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(cohort.sample(frac=1, random_state=13).reset_index(drop=True),
+                         is_training_site=True, stratify_by=self.STRATIFY, seed=42)
+        role_a = fold_membership(fold, a, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        role_b = fold_membership(fold, b, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        assert membership_fingerprint(role_a, a, fold=fold) == \
+               membership_fingerprint(role_b, b, fold=fold)
+
+    def test_reordering_does_not_unbalance_the_folds(self):
+        """The fix must not cost the balance the shuffling was there to provide."""
+        cohort = self._cohort(n=6000)
+        assigned = assign_folds(cohort, is_training_site=True,
+                                stratify_by=self.STRATIFY, seed=42)
+        sizes = assigned.fold.value_counts()
+        assert (sizes.max() - sizes.min()) <= 5
+
+    def test_a_different_seed_still_gives_a_different_assignment(self):
+        """Determinism in row order, not determinism overall."""
+        cohort = self._cohort()
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=99)
+        assert not (a.fold.to_numpy() == b.fold.to_numpy()).all()
+
+    def test_adding_a_patient_invalidates_the_fingerprint(self):
+        """A changed cohort *should* invalidate downstream artifacts.
+
+        An earlier version of this test asserted that most patients keep their fold
+        when one is added - the wrong property to want. A cohort that gains or loses
+        a patient is a different population, and any checkpoint trained on the old one
+        must be refused rather than partially reused. What matters is that the change
+        is detected, not that it is small.
+        """
+        cohort = self._cohort(n=2000)
+        extra = pd.DataFrame([{
+            "patient_id": "p99999", "site": "mimic-cxr", "view": "AP",
+            "sex": "Female", "age_bin": "40-59", "Cardiomegaly": 1.0,
+        }])
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(pd.concat([cohort, extra], ignore_index=True),
+                         is_training_site=True, stratify_by=self.STRATIFY, seed=42)
+        assert split_fingerprint(a) != split_fingerprint(b)
+
+    def test_removing_a_patient_invalidates_the_fingerprint(self):
+        cohort = self._cohort(n=2000)
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(cohort.iloc[1:].reset_index(drop=True),
+                         is_training_site=True, stratify_by=self.STRATIFY, seed=42)
+        assert split_fingerprint(a) != split_fingerprint(b)
+
+
+class TestSplitFingerprint:
+    """An artifact must be tied to the partition it was produced under.
+
+    Without this, a checkpoint is identified only by site and fold, so a model
+    trained under one assignment can be evaluated under another. That is exactly what
+    a cohort rebuild caused: every patient moved fold, and the balance, coverage and
+    out-of-fold checks all passed because each compared the predictions against the
+    *new* assignment rather than the one training had used.
+    """
+
+    def _cohort(self, n=2000, seed=0):
+        rng = np.random.default_rng(seed)
+        return pd.DataFrame({
+            "patient_id": [f"p{i:05d}" for i in range(n)],
+            "site": "mimic-cxr",
+            "view": rng.choice(["AP", "PA"], n),
+            "sex": rng.choice(["Female", "Male"], n),
+            "Cardiomegaly": rng.binomial(1, 0.3, n).astype(float),
+        })
+
+    STRATIFY = ["view", "sex", "Cardiomegaly"]
+
+    def _assigned(self, seed=42, **kwargs):
+        return assign_folds(self._cohort(**kwargs), is_training_site=True,
+                            stratify_by=self.STRATIFY, seed=seed)
+
+    def test_survives_a_row_reorder(self):
+        """It fixes who is in which fold, not how the table is ordered."""
+        cohort = self._cohort()
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(cohort.sample(frac=1, random_state=3).reset_index(drop=True),
+                         is_training_site=True, stratify_by=self.STRATIFY, seed=42)
+        assert split_fingerprint(a) == split_fingerprint(b)
+
+    def test_changes_when_one_patient_moves(self):
+        a = self._assigned()
+        b = a.copy()
+        b.loc[0, "fold"] = (b.loc[0, "fold"] + 1) % 5
+        assert split_fingerprint(a) != split_fingerprint(b)
+
+    def test_unrelated_columns_leave_it_alone(self):
+        a = self._assigned()
+        assert split_fingerprint(a) == split_fingerprint(a.assign(extra=1))
+
+    def test_a_different_seed_gives_a_different_fingerprint(self):
+        assert split_fingerprint(self._assigned(seed=42)) != \
+               split_fingerprint(self._assigned(seed=99))
+
+    def test_missing_fold_column_raises(self):
+        with pytest.raises(SplitError, match="fold"):
+            split_fingerprint(self._cohort())
+
+    def test_the_same_patients_at_two_sites_do_not_collide(self):
+        """Patient identifiers are unique within an institution, not across them."""
+        assigned = self._assigned()
+        elsewhere = assigned.assign(site="chexpert")
+        assert split_fingerprint(assigned) != split_fingerprint(elsewhere)
+
+    def test_site_can_be_given_explicitly(self):
+        assigned = self._assigned().drop(columns=["site"])
+        assert split_fingerprint(assigned, site="mimic-cxr") != \
+               split_fingerprint(assigned, site="chexpert")
+
+    def test_an_unscoped_fingerprint_is_refused(self):
+        assigned = self._assigned().drop(columns=["site"])
+        with pytest.raises(SplitError, match="site"):
+            split_fingerprint(assigned)
+
+    def test_a_mixed_site_cohort_is_refused(self):
+        assigned = self._assigned()
+        assigned.loc[:10, "site"] = "chexpert"
+        with pytest.raises(SplitError, match="spans"):
+            split_fingerprint(assigned)
+
+    def test_membership_fingerprints_differ_between_folds(self):
+        cohort = self._assigned()
+        prints = set()
+        for fold in range(5):
+            role = fold_membership(fold, cohort, stratify_by=self.STRATIFY,
+                                   val_stratify_by=["view", "sex"], seed=42)
+            prints.add(membership_fingerprint(role, cohort, fold=fold))
+        assert len(prints) == 5
+
+    def test_membership_fingerprint_is_stricter_than_the_split(self):
+        """Two runs can agree on every fold and still disagree on validation."""
+        cohort = self._assigned()
+        role_a = fold_membership(0, cohort, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        role_b = fold_membership(0, cohort, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=99)
+        assert membership_fingerprint(role_a, cohort) != \
+               membership_fingerprint(role_b, cohort)
+
+    def test_membership_fingerprint_survives_a_reorder(self):
+        cohort = self._cohort()
+        a = assign_folds(cohort, is_training_site=True,
+                         stratify_by=self.STRATIFY, seed=42)
+        b = assign_folds(cohort.sample(frac=1, random_state=5).reset_index(drop=True),
+                         is_training_site=True, stratify_by=self.STRATIFY, seed=42)
+        role_a = fold_membership(0, a, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        role_b = fold_membership(0, b, stratify_by=self.STRATIFY,
+                                 val_stratify_by=["view", "sex"], seed=42)
+        assert membership_fingerprint(role_a, a) == membership_fingerprint(role_b, b)
+
+    def test_mismatched_length_raises(self):
+        cohort = self._assigned()
+        role = pd.Series(["train"] * (len(cohort) - 1))
+        with pytest.raises(SplitError, match="same patients"):
+            membership_fingerprint(role, cohort)
+
+
+class TestOutOfFoldRefusesAForeignPartition:
+    """The check that closes the loophole.
+
+    Every other guard here is self-referential: it confirms the predictions are
+    consistent with the partition passed in, not that the models were trained under
+    it. A partition from a different seed satisfies all of them.
+    """
+
+    STRATIFY = ["view", "sex", "Cardiomegaly"]
+
+    def _setup(self, seed):
+        rng = np.random.default_rng(0)
+        n = 1000
+        cohort = pd.DataFrame({
+            "patient_id": [f"p{i:04d}" for i in range(n)],
+            "site": "mimic-cxr",
+            "view": rng.choice(["AP", "PA"], n),
+            "sex": rng.choice(["Female", "Male"], n),
+            "Cardiomegaly": rng.binomial(1, 0.3, n).astype(float),
+        })
+        assigned = assign_folds(cohort, is_training_site=True,
+                                stratify_by=self.STRATIFY, seed=seed)
+        preds = {
+            fold: pd.DataFrame({
+                "patient_id": assigned[assigned.fold == fold].patient_id,
+                "score": 0.5,
+            })
+            for fold in range(5)
+        }
+        return assigned, preds
+
+    def test_matching_partition_passes(self):
+        assigned, preds = self._setup(42)
+        pooled = assemble_out_of_fold(
+            preds, assigned, expected_fingerprint=split_fingerprint(assigned))
+        assert len(pooled) == len(assigned)
+
+    def test_a_foreign_partition_passes_every_other_check(self):
+        """Why the fingerprint is necessary rather than belt-and-braces.
+
+        Given its *own* fingerprint, a partition from a different seed satisfies every
+        other guard - coverage, uniqueness, fold provenance. Only comparing against
+        the partition the models were trained under distinguishes the two.
+        """
+        other, other_preds = self._setup(99)
+        pooled = assemble_out_of_fold(
+            other_preds, other, expected_fingerprint=split_fingerprint(other))
+        assert len(pooled) == len(other)
+
+    def test_the_fingerprint_cannot_be_omitted(self):
+        """It was optional once, and that is how the failure survived."""
+        assigned, preds = self._setup(42)
+        with pytest.raises(TypeError):
+            assemble_out_of_fold(preds, assigned)
+
+    def test_an_empty_fingerprint_is_refused(self):
+        """Not satisfiable by passing something falsy."""
+        assigned, preds = self._setup(42)
+        with pytest.raises(SplitFingerprintError, match="required"):
+            assemble_out_of_fold(preds, assigned, expected_fingerprint="")
+
+    def test_the_refusal_says_where_to_get_it(self):
+        assigned, preds = self._setup(42)
+        with pytest.raises(SplitFingerprintError, match="recorded on the checkpoints"):
+            assemble_out_of_fold(preds, assigned, expected_fingerprint=None)
+
+    def test_a_foreign_partition_is_refused_with_the_fingerprint(self):
+        trained_on, _ = self._setup(42)
+        other, other_preds = self._setup(99)
+        with pytest.raises(SplitFingerprintError, match="not the one the"):
+            assemble_out_of_fold(other_preds, other,
+                                 expected_fingerprint=split_fingerprint(trained_on))
+
+    def test_the_error_says_what_to_do(self):
+        trained_on, _ = self._setup(42)
+        other, other_preds = self._setup(99)
+        with pytest.raises(SplitFingerprintError, match="Retrain"):
+            assemble_out_of_fold(other_preds, other,
+                                 expected_fingerprint=split_fingerprint(trained_on))
