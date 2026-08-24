@@ -225,6 +225,30 @@ patient. Standardisation needs age and sex, so it uses the complete-demographic
 subset. The two stages therefore have different denominators, and the number
 excluded from standardisation is reported per site.
 
+### 3.1b Age variables
+
+Three age variables exist and are not interchangeable:
+
+| variable | definition | role |
+|---|---|---|
+| `age_band` | bands at {', '.join(str(e) for e in cfg.age_bands)} | the adjustment variable |
+| `age_bin` | the same bands, from `demographics.age_bins` | cohort description, splits |
+| `age_group` | binary at {cfg.primary_age_threshold} | supplementary lane only |
+
+`age_band` and `age_bin` currently share edges but are derived by separate code
+paths from separate config keys, so they can drift apart.
+
+The pre-specified adjustment set is **{' × '.join(cfg.analysis['adjust_for'])}**, and
+it is used in all three places that must agree: the adjustment itself
+(`analysis.adjust_for`), the strata standardisation averages over
+(`analysis.standardization.strata`), and the strata the positivity gate counts in
+(`analysis.positivity.strata`). The config loader rejects any config in which the
+three disagree. Standardising over strata the gate never checked would reweight
+cells with no support, and adjusting for a variable the standardisation ignored
+would leave the two gaps answering different questions.
+
+`age_group` carries no confirmatory claim.
+
 ### 3.2 Stage two — is it the patients?
 
 Both acquisition arms are reweighted to the site's own demographic distribution over
@@ -314,7 +338,7 @@ is, and therefore how much work standardisation has to do.
 ## 5. Positivity
 
 Standardisation is only meaningful where both acquisition arms contain patients in
-every demographic stratum. Three conditions, checked per label and site:
+every demographic stratum. Four conditions, checked per label and site:
 
 - at least {cfg.analysis['positivity']['min_positives_per_cell']} disease-positive
   patients per arm × stratum
@@ -322,6 +346,9 @@ every demographic stratum. Three conditions, checked per label and site:
   {cfg.analysis['positivity']['max_reweight_ratio']}×
 - no stratum's share moved by more than
   {cfg.analysis['positivity']['max_reweight_distance']} in absolute terms
+- no more than {cfg.analysis['positivity']['max_dropped_share']} of bootstrap
+  replicates dropping a stratum absent from one arm; above that the stratification
+  is unstable and the standardised estimate is flagged rather than reported plainly
 
 The power gate cannot see these: an arm of three thousand positives can still hold
 four patients in one stratum. Analyses that fail are reported with the flag rather

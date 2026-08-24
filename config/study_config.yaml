@@ -282,5 +282,6 @@ analysis:
     min_positives_per_cell: 10
     max_reweight_distance: 0.30
     max_reweight_ratio: 3.0
+    max_dropped_share: 0.05
   interaction:
     min_events_per_cell: 10
