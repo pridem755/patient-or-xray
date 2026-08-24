@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -109,34 +110,56 @@ class CheckpointProvenance:
         self,
         *,
         split_fingerprint: str,
-        membership_fingerprint: str | None = None,
+        membership_fingerprint: str,
+        site: str | None = None,
+        fold: int | None = None,
+        labels: list[str] | None = None,
+        architecture: str | None = None,
         cohort_hash: str | None = None,
     ) -> None:
-        """Raise unless the partition in hand is the one this model saw.
+        """Raise unless this checkpoint belongs to the experiment in hand.
+
+        Label order is checked, not just membership: the classifier head is
+        positional, so a reordered list yields valid tensors attached to the
+        wrong diseases.
 
         Raises
         ------
         TrainError
             On any mismatch, naming what differs.
         """
+        where = f"{self.site} fold {self.fold}"
+        if site is not None and site != self.site:
+            raise TrainError(f"{where}: expected site {site!r}")
+        if fold is not None and int(fold) != int(self.fold):
+            raise TrainError(f"{where}: expected fold {fold}")
         if split_fingerprint != self.split_fingerprint:
             raise TrainError(
-                f"{self.site} fold {self.fold}: trained under fold mapping "
-                f"{self.split_fingerprint}, but {split_fingerprint} is in hand. "
-                "Patients it trained on are now in its test fold."
+                f"{where}: trained under fold mapping {self.split_fingerprint}, "
+                f"but {split_fingerprint} is in hand. Patients it trained on are "
+                "now in its test fold."
             )
-        if (membership_fingerprint is not None
-                and membership_fingerprint != self.membership_fingerprint):
+        if membership_fingerprint != self.membership_fingerprint:
             raise TrainError(
-                f"{self.site} fold {self.fold}: folds match but the train/validation "
-                f"split does not ({self.membership_fingerprint} at training, "
+                f"{where}: folds match but the train/validation split does not "
+                f"({self.membership_fingerprint} at training, "
                 f"{membership_fingerprint} now)."
+            )
+        if labels is not None and list(labels) != list(self.labels):
+            raise TrainError(
+                f"{where}: label order differs from training. The head is "
+                f"positional, so scores would attach to the wrong diseases. "
+                f"Trained on {list(self.labels)}."
+            )
+        if architecture is not None and architecture != self.architecture:
+            raise TrainError(
+                f"{where}: trained as {self.architecture}, not {architecture}"
             )
         if (cohort_hash is not None and self.cohort_hash is not None
                 and cohort_hash != self.cohort_hash):
             raise TrainError(
-                f"{self.site} fold {self.fold}: trained on cohort "
-                f"{self.cohort_hash}, but {cohort_hash} is in hand."
+                f"{where}: trained on cohort {self.cohort_hash}, "
+                f"but {cohort_hash} is in hand."
             )
 
 
@@ -165,22 +188,19 @@ def save_checkpoint(
 
 def load_checkpoint(
     path: str | Path,
-    n_labels: int,
-    architecture: str,
     *,
-    split_fingerprint: str | None = None,
-    membership_fingerprint: str | None = None,
+    split_fingerprint: str,
+    membership_fingerprint: str,
+    labels: list[str],
+    architecture: str,
+    site: str | None = None,
+    fold: int | None = None,
     cohort_hash: str | None = None,
-    require_provenance: bool = True,
 ):
-    """Load a checkpoint, refusing one trained under a different partition.
+    """Load a checkpoint, refusing one from a different experiment.
 
-    Parameters
-    ----------
-    split_fingerprint, membership_fingerprint, cohort_hash
-        Partition to evaluate under. Omitting them skips the check.
-    require_provenance
-        Refuse a checkpoint saved without provenance.
+    Every identifying argument is required. A checkpoint that is loaded without
+    being checked is the failure this exists to prevent.
 
     Returns
     -------
@@ -189,8 +209,7 @@ def load_checkpoint(
     Raises
     ------
     TrainError
-        If the file is absent, carries no provenance, or was trained under a
-        different partition.
+        If the file is absent, carries no provenance, or does not match.
     """
     import torch
 
@@ -200,23 +219,22 @@ def load_checkpoint(
 
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict) or "provenance" not in payload:
-        if require_provenance:
-            raise TrainError(
-                f"{path.name} carries no provenance and cannot be shown to be "
-                "out-of-fold for anyone; retrain it"
-            )
-        model = build_model(architecture, n_labels, pretrained=False)
-        model.load_state_dict(payload)
-        return model, None
+        raise TrainError(
+            f"{path.name} carries no provenance and cannot be shown to be "
+            "out-of-fold for anyone; retrain it"
+        )
 
     provenance = CheckpointProvenance(**payload["provenance"])
-    if split_fingerprint is not None:
-        provenance.assert_matches(
-            split_fingerprint=split_fingerprint,
-            membership_fingerprint=membership_fingerprint,
-            cohort_hash=cohort_hash,
-        )
-    model = build_model(architecture, n_labels, pretrained=False)
+    provenance.assert_matches(
+        split_fingerprint=split_fingerprint,
+        membership_fingerprint=membership_fingerprint,
+        site=site,
+        fold=fold,
+        labels=list(labels),
+        architecture=architecture,
+        cohort_hash=cohort_hash,
+    )
+    model = build_model(architecture, len(labels), pretrained=False)
     model.load_state_dict(payload["state_dict"])
     return model, provenance
 
@@ -438,9 +456,24 @@ def build_model(architecture: str, n_labels: int, *, pretrained: bool = True):
 # --------------------------------------------------------------------------- #
 
 
-def _loader(dataset, config: TrainConfig, *, shuffle: bool):
+def _seed_worker(worker_id: int) -> None:
+    """Seed a DataLoader worker from the parent's per-worker seed."""
+    import torch
+
+    seed = torch.initial_seed() % 2**32
+    np.random.seed(seed)
+    random.seed(seed)
+
+
+def _loader(dataset, config: TrainConfig, *, shuffle: bool, seed: int | None = None):
+    """Build a DataLoader with reproducible shuffling and worker seeding."""
     import torch
     from torch.utils.data import DataLoader
+
+    generator = None
+    if shuffle:
+        generator = torch.Generator()
+        generator.manual_seed(config.seed if seed is None else seed)
 
     return DataLoader(
         dataset,
@@ -449,6 +482,8 @@ def _loader(dataset, config: TrainConfig, *, shuffle: bool):
         num_workers=config.num_workers,
         pin_memory=torch.cuda.is_available(),
         drop_last=False,
+        generator=generator,
+        worker_init_fn=_seed_worker,
     )
 
 
@@ -463,8 +498,8 @@ def train_fold(
     checkpoint_dir: str | Path | None = None,
     device: str | None = None,
     progress: Callable[[str], None] = print,
-    split_fingerprint: str | None = None,
-    membership_fingerprint: str | None = None,
+    split_fingerprint: str = "",
+    membership_fingerprint: str = "",
     cohort_hash: str | None = None,
 ) -> tuple[object, TrainingHistory]:
     """Train one fold and return the best model by validation macro-AUROC.
@@ -477,19 +512,30 @@ def train_fold(
     Parameters
     ----------
     split_fingerprint, membership_fingerprint, cohort_hash
-        Partition being trained under, recorded in the checkpoint so a later
-        mismatch is refused.
+        Partition being trained under, recorded in the checkpoint. Both
+        fingerprints are required when ``checkpoint_dir`` is given.
 
     Raises
     ------
     TrainError
-        If the frames overlap. Validation must be disjoint from training, or the
-        stopping point and the operating threshold are chosen on data the model has
-        already seen.
+        If the frames overlap, or a checkpoint would be written without
+        provenance.
     """
     import torch
     from torch.optim import AdamW
     from torch.optim.lr_scheduler import LambdaLR
+
+    if checkpoint_dir is not None and not (split_fingerprint and membership_fingerprint):
+        missing = [
+            name for name, value in (
+                ("split_fingerprint", split_fingerprint),
+                ("membership_fingerprint", membership_fingerprint),
+            ) if not value
+        ]
+        raise TrainError(
+            f"cannot write a checkpoint without {' and '.join(missing)}: it could "
+            "not be shown to be out-of-fold for anyone"
+        )
 
     overlap = set(train_frame["patient_id"]) & set(val_frame["patient_id"])
     if overlap:
@@ -506,7 +552,8 @@ def train_fold(
                                    train=True, config=config)
     val_set = CachedImageDataset(val_frame, cache_index, config.labels,
                                  train=False, config=config)
-    train_loader = _loader(train_set, config, shuffle=True)
+    train_loader = _loader(train_set, config, shuffle=True,
+                           seed=config.seed + fold)
     val_loader = _loader(val_set, config, shuffle=False)
 
     model = build_model(config.architecture, len(config.labels)).to(device)
@@ -601,8 +648,8 @@ def train_fold(
         directory.mkdir(parents=True, exist_ok=True)
         provenance = CheckpointProvenance(
             site=site, fold=fold,
-            split_fingerprint=split_fingerprint or "",
-            membership_fingerprint=membership_fingerprint or "",
+            split_fingerprint=split_fingerprint,
+            membership_fingerprint=membership_fingerprint,
             labels=list(config.labels),
             architecture=config.architecture,
             cohort_hash=cohort_hash,
@@ -610,12 +657,6 @@ def train_fold(
             best_val_macro_auroc=float(history.best_val_macro_auroc),
             n_train=len(train_frame), n_val=len(val_frame),
         )
-        if not split_fingerprint:
-            progress(
-                "  WARNING: no split fingerprint recorded. This checkpoint cannot "
-                "prove which patients it trained on, and will be refused by "
-                "load_checkpoint."
-            )
         save_checkpoint(model, provenance, directory, state=best_state)
         history.to_frame().to_csv(directory / f"{site}_fold{fold}_history.csv", index=False)
         (directory / f"{site}_fold{fold}_config.json").write_text(

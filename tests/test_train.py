@@ -253,7 +253,10 @@ class TestTrainFold:
         monkeypatch.setattr("pxr.model.train.build_model",
                             lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
         train_fold(frame.iloc[:40], frame.iloc[40:], cache, config, site="test", fold=2,
-                   checkpoint_dir=tmp_path / "ckpt", progress=lambda _: None)
+                   checkpoint_dir=tmp_path / "ckpt",
+                   split_fingerprint="1234567890abcdef",
+                   membership_fingerprint="fedcba0987654321",
+                   progress=lambda _: None)
         assert (tmp_path / "ckpt" / "test_fold2.pt").exists()
         assert (tmp_path / "ckpt" / "test_fold2_history.csv").exists()
         assert (tmp_path / "ckpt" / "test_fold2_config.json").exists()
@@ -293,7 +296,7 @@ class TestPredict:
 
 
 class TestCheckpointProvenance:
-    """A checkpoint must prove which patients it trained on."""
+    """A checkpoint must prove which experiment it belongs to."""
 
     def _provenance(self, **overrides):
         from pxr.model.train import CheckpointProvenance
@@ -315,84 +318,74 @@ class TestCheckpointProvenance:
         model = build_model("densenet121", len(LABELS), pretrained=False)
         return save_checkpoint(model, self._provenance(**overrides), tmp_path)
 
-    def test_the_matching_partition_loads(self, tmp_path):
+    def _load(self, path, **overrides):
         from pxr.model.train import load_checkpoint
 
-        path = self._saved(tmp_path)
-        model, provenance = load_checkpoint(
-            path, len(LABELS), "densenet121",
+        kwargs = dict(
             split_fingerprint="aaaaaaaaaaaaaaaa",
-            membership_fingerprint="bbbbbbbbbbbbbbbb")
+            membership_fingerprint="bbbbbbbbbbbbbbbb",
+            labels=list(LABELS), architecture="densenet121",
+        )
+        kwargs.update(overrides)
+        return load_checkpoint(path, **kwargs)
+
+    def test_the_matching_experiment_loads(self, tmp_path):
+        model, provenance = self._load(self._saved(tmp_path))
         assert model is not None
         assert provenance.best_val_macro_auroc == pytest.approx(0.8458)
 
     def test_a_different_fold_assignment_is_refused(self, tmp_path):
-        from pxr.model.train import load_checkpoint
-
-        path = self._saved(tmp_path)
         with pytest.raises(TrainError, match="fold mapping"):
-            load_checkpoint(path, len(LABELS), "densenet121",
-                            split_fingerprint="zzzzzzzzzzzzzzzz")
+            self._load(self._saved(tmp_path), split_fingerprint="zzzzzzzzzzzzzzzz")
 
     def test_a_different_validation_split_is_refused(self, tmp_path):
         """Folds can match while the stopping epoch was chosen elsewhere."""
-        from pxr.model.train import load_checkpoint
-
-        path = self._saved(tmp_path)
         with pytest.raises(TrainError, match="train/validation"):
-            load_checkpoint(path, len(LABELS), "densenet121",
-                            split_fingerprint="aaaaaaaaaaaaaaaa",
-                            membership_fingerprint="zzzzzzzzzzzzzzzz")
+            self._load(self._saved(tmp_path), membership_fingerprint="zzzzzzzzzzzzzzzz")
+
+    def test_a_different_site_is_refused(self, tmp_path):
+        with pytest.raises(TrainError, match="expected site"):
+            self._load(self._saved(tmp_path), site="mimic-cxr")
+
+    def test_a_different_fold_number_is_refused(self, tmp_path):
+        with pytest.raises(TrainError, match="expected fold"):
+            self._load(self._saved(tmp_path), fold=3)
+
+    def test_reordered_labels_are_refused(self, tmp_path):
+        """The head is positional: same labels, different order, wrong diseases."""
+        reordered = list(reversed(LABELS))
+        with pytest.raises(TrainError, match="label order"):
+            self._load(self._saved(tmp_path), labels=reordered)
+
+    def test_a_different_architecture_is_refused(self, tmp_path):
+        with pytest.raises(TrainError, match="trained as"):
+            self._load(self._saved(tmp_path), architecture="resnet50")
 
     def test_a_different_cohort_is_refused(self, tmp_path):
-        from pxr.model.train import load_checkpoint
-
-        path = self._saved(tmp_path)
         with pytest.raises(TrainError, match="cohort"):
-            load_checkpoint(path, len(LABELS), "densenet121",
-                            split_fingerprint="aaaaaaaaaaaaaaaa",
-                            membership_fingerprint="bbbbbbbbbbbbbbbb",
-                            cohort_hash="ffffffffffff")
+            self._load(self._saved(tmp_path), cohort_hash="ffffffffffff")
 
     def test_a_checkpoint_without_provenance_is_refused(self, tmp_path):
         """Legacy files cannot be shown to be out-of-fold for anyone."""
         import torch
 
-        from pxr.model.train import load_checkpoint
-
         model = build_model("densenet121", len(LABELS), pretrained=False)
         path = tmp_path / "legacy_fold0.pt"
         torch.save(model.state_dict(), path)
         with pytest.raises(TrainError, match="no provenance"):
-            load_checkpoint(path, len(LABELS), "densenet121",
-                            split_fingerprint="aaaaaaaaaaaaaaaa")
+            self._load(path)
 
-    def test_a_legacy_checkpoint_can_be_loaded_deliberately(self, tmp_path):
-        """Refusal is the default but can be waived explicitly."""
-        import torch
-
-        from pxr.model.train import load_checkpoint
-
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        path = tmp_path / "legacy_fold0.pt"
-        torch.save(model.state_dict(), path)
-        loaded, provenance = load_checkpoint(
-            path, len(LABELS), "densenet121", require_provenance=False)
-        assert loaded is not None and provenance is None
-
-    def test_omitting_the_fingerprint_skips_the_check(self, tmp_path):
-        """A plain load stays possible; the fingerprint is what protects."""
+    def test_the_check_cannot_be_skipped(self, tmp_path):
+        """Every identifying argument is required."""
         from pxr.model.train import load_checkpoint
 
         path = self._saved(tmp_path)
-        model, provenance = load_checkpoint(path, len(LABELS), "densenet121")
-        assert provenance.site == "chexpert"
+        with pytest.raises(TypeError):
+            load_checkpoint(path)
 
     def test_a_missing_file_raises(self, tmp_path):
-        from pxr.model.train import load_checkpoint
-
         with pytest.raises(TrainError, match="no checkpoint"):
-            load_checkpoint(tmp_path / "absent.pt", len(LABELS), "densenet121")
+            self._load(tmp_path / "absent.pt")
 
     def test_weights_and_provenance_travel_in_one_file(self, tmp_path):
         """A sidecar could be deleted while the weights still load."""
@@ -402,8 +395,6 @@ class TestCheckpointProvenance:
 
     def test_train_fold_records_the_fingerprints(self, frame, cache, config,
                                                  tmp_path, monkeypatch):
-        from pxr.model.train import load_checkpoint
-
         monkeypatch.setattr("pxr.model.train.build_model",
                             lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
         train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
@@ -412,19 +403,71 @@ class TestCheckpointProvenance:
                    membership_fingerprint="fedcba0987654321",
                    cohort_hash="deadbeefcafe",
                    progress=lambda _: None)
-        _, provenance = load_checkpoint(
-            tmp_path / "test_fold1.pt", len(config.labels), config.architecture,
+        _, provenance = self._load(
+            tmp_path / "test_fold1.pt",
             split_fingerprint="1234567890abcdef",
-            membership_fingerprint="fedcba0987654321")
+            membership_fingerprint="fedcba0987654321",
+            labels=list(config.labels), architecture=config.architecture)
         assert provenance.cohort_hash == "deadbeefcafe"
         assert provenance.labels == list(config.labels)
 
-    def test_train_fold_warns_when_no_fingerprint_is_given(self, frame, cache, config,
-                                                           tmp_path, monkeypatch):
+    def test_train_fold_refuses_to_write_without_a_split_fingerprint(
+            self, frame, cache, config, tmp_path, monkeypatch):
         monkeypatch.setattr("pxr.model.train.build_model",
                             lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        messages = []
-        train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                   site="test", fold=2, checkpoint_dir=tmp_path,
-                   progress=messages.append)
-        assert any("no split fingerprint" in m for m in messages)
+        with pytest.raises(TrainError, match="split_fingerprint"):
+            train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
+                       site="test", fold=2, checkpoint_dir=tmp_path,
+                       membership_fingerprint="fedcba0987654321",
+                       progress=lambda _: None)
+
+    def test_train_fold_refuses_to_write_without_a_membership_fingerprint(
+            self, frame, cache, config, tmp_path, monkeypatch):
+        monkeypatch.setattr("pxr.model.train.build_model",
+                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
+        with pytest.raises(TrainError, match="membership_fingerprint"):
+            train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
+                       site="test", fold=3, checkpoint_dir=tmp_path,
+                       split_fingerprint="1234567890abcdef",
+                       progress=lambda _: None)
+
+    def test_it_refuses_before_training_rather_than_after(
+            self, frame, cache, config, tmp_path, monkeypatch):
+        """The check costs nothing if it fires first."""
+        def explode(*args, **kwargs):
+            raise AssertionError("training should not have started")
+
+        monkeypatch.setattr("pxr.model.train.build_model", explode)
+        with pytest.raises(TrainError, match="fingerprint"):
+            train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
+                       site="test", fold=4, checkpoint_dir=tmp_path,
+                       progress=lambda _: None)
+
+    def test_training_without_a_checkpoint_needs_no_fingerprint(
+            self, frame, cache, config, monkeypatch):
+        """Nothing is persisted, so nothing can later be mismatched."""
+        monkeypatch.setattr("pxr.model.train.build_model",
+                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
+        _, history = train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
+                                site="test", fold=0, progress=lambda _: None)
+        assert history.best_epoch >= 0
+
+
+class TestLoaderSeeding:
+    """Shuffling is reproducible across runs."""
+
+    def _order(self, frame, cache, config, seed):
+        """Batch order as image means, which identify the images without nan."""
+        from pxr.model.train import CachedImageDataset, _loader
+
+        dataset = CachedImageDataset(frame, cache, LABELS, train=False, config=config)
+        loader = _loader(dataset, config, shuffle=True, seed=seed)
+        return [round(float(images.mean()), 6) for images, _ in loader]
+
+    def test_the_same_seed_gives_the_same_batch_order(self, frame, cache, config):
+        assert self._order(frame, cache, config, 7) == \
+               self._order(frame, cache, config, 7)
+
+    def test_a_different_seed_gives_a_different_order(self, frame, cache, config):
+        assert self._order(frame, cache, config, 7) != \
+               self._order(frame, cache, config, 8)
