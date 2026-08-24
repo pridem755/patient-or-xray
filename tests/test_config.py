@@ -174,7 +174,10 @@ class TestValidation:
 class TestPathsAndNaming:
     def test_drive_path_resolves_under_root(self):
         cfg = load_config(REAL)
-        assert str(cfg.drive_path("cohorts")).endswith("patient-or-xray/data/cohorts")
+        # Compare path components, not a "/"-joined string suffix: the config uses
+        # POSIX separators but Path renders with the host separator, so the string
+        # form of this path differs on Windows.
+        assert cfg.drive_path("cohorts").parts[-3:] == ("patient-or-xray", "data", "cohorts")
 
     def test_unknown_path_key_raises(self):
         with pytest.raises(ConfigError, match="unknown path key"):

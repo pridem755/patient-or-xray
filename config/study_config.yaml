@@ -226,8 +226,7 @@ analysis:
 
   exposure: view                          
   exposure_levels: [PA, AP]                
-  primary_endpoint: view_fnr_gap           
-  adjust_for: [age_group, sex]
+  primary_endpoint: view_fnr_gap
   secondary_endpoints: [fpr_gap, auroc_gap, auprc_gap, calibration_gap]
   supplementary_endpoints: [demographic_fnr_gap, demographic_view_interaction]
   threshold_rule:
@@ -235,8 +234,8 @@ analysis:
     fixed_sensitivity_target: 0.90         
     sensitivity_rule: youden               
   standardization:
-    reference: site_demographic_mix       
-    strata: [age_group, sex]
+    reference: site_demographic_mix
+    strata: [age_band, sex]
     sensitivity_reference: pooled_across_sites
     applies_to: [fnr, fpr]               
   calibration:
