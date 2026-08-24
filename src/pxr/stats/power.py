@@ -10,7 +10,10 @@ __all__ = [
     "PowerError",
     "CellPower",
     "DEFAULT_AGE_THRESHOLD",
-    "DEFAULT_CONTRASTS",
+    "SUPPLEMENTARY_CONTRASTS",
+    "DEFAULT_AGE_BANDS",
+    "DEFAULT_AGE_BAND_LABELS",
+    "add_age_band",
     "DEFAULT_EXPOSURE",
     "DEFAULT_EXPOSURE_LEVELS",
     "add_age_group",
@@ -29,35 +32,45 @@ class PowerError(ValueError):
 
 DEFAULT_AGE_THRESHOLD: int = 65
 
-DEFAULT_CONTRASTS: dict[str, tuple[str, str]] = {
+DEFAULT_AGE_BANDS: tuple[int, ...] = (18, 40, 60, 80, 121)
+DEFAULT_AGE_BAND_LABELS: tuple[str, ...] = ("18-39", "40-59", "60-79", "80+")
+
+SUPPLEMENTARY_CONTRASTS: dict[str, tuple[str, str]] = {
     "sex": ("Female", "Male"),
     "age_group": ("<65", ">=65"),
 }
+
 
 DEFAULT_EXPOSURE = "view"
 DEFAULT_EXPOSURE_LEVELS: tuple[str, str] = ("PA", "AP")
 
 
-def add_age_group(
-    df: pd.DataFrame, threshold: int = DEFAULT_AGE_THRESHOLD, column: str = "age_group"
+def add_age_band(
+    df: pd.DataFrame,
+    *,
+    edges: tuple[int, ...] = DEFAULT_AGE_BANDS,
+    labels: tuple[str, ...] = DEFAULT_AGE_BAND_LABELS,
+    column: str = "age_band",
 ) -> pd.DataFrame:
-    """Derive the binary age contrast from continuous age.
+    """Attach the standardisation age bands.
 
-    The threshold is a fixed clinical value declared in the configuration, never a
-    quantile of the observed data: a median split would make the contrast depend on
-    the cohorts themselves, which is exactly the data-dependent choice a
-    preregistration is meant to exclude.
+    Rows outside the bands are left missing and excluded from the imbalance
+    report; the analysis refuses them outright.
+
+    Raises
+    ------
+    PowerError
+        If ``age`` is absent.
     """
     if "age" not in df.columns:
-        raise PowerError("cannot derive an age group without an 'age' column")
+        raise PowerError("cohort has no 'age' column to band")
     out = df.copy()
-    out[column] = np.where(out["age"] < threshold, "<65", ">=65")
-    if threshold != DEFAULT_AGE_THRESHOLD:  # keep labels honest if the cut moves
-        out[column] = np.where(out["age"] < threshold, f"<{threshold}", f">={threshold}")
+    out[column] = pd.cut(out["age"], bins=list(edges), labels=list(labels),
+                         right=False, include_lowest=True).astype("object")
     return out
 
 
-@dataclass(frozen=True)
+@dataclass
 class CellPower:
     """Power verdict for one inferential cell."""
 
@@ -76,6 +89,49 @@ class CellPower:
 # --------------------------------------------------------------------------- #
 # Core power calculations
 # --------------------------------------------------------------------------- #
+
+
+def add_age_group(
+    df: pd.DataFrame,
+    threshold: int = DEFAULT_AGE_THRESHOLD,
+    column: str = "age_group",
+    *,
+    on_missing: str = "raise",
+) -> pd.DataFrame:
+    """Attach the binary age contrast used by the supplementary lane.
+
+    This is not the primary stratification. Age x sex standardisation uses the
+    four bands in :func:`add_age_band`; this binary split is retained only for
+    the supplementary demographic analysis.
+
+    Parameters
+    ----------
+    on_missing
+        ``"raise"`` refuses a missing age; ``"drop"`` removes those rows. A
+        missing age must not fall silently into the older group.
+
+    Raises
+    ------
+    PowerError
+        If ``age`` is absent, or missing under ``"raise"``.
+    """
+    if "age" not in df.columns:
+        raise PowerError("cohort has no 'age' column")
+    if on_missing not in ("raise", "drop"):
+        raise PowerError(f"unknown on_missing mode: {on_missing!r}")
+
+    out = df.copy()
+    missing = out["age"].isna()
+    if missing.any():
+        if on_missing == "raise":
+            raise PowerError(
+                f"{int(missing.sum())} row(s) have no age; drop them explicitly or "
+                "pass on_missing='drop'"
+            )
+        out = out.loc[~missing].copy()
+
+    out[column] = np.where(out["age"] < threshold, f"<{threshold}", f">={threshold}")
+    return out
 
 
 def closed_form_power(
@@ -112,7 +168,7 @@ def simulate_power(
     """Probability of detecting the difference ``p_a - p_b`` at these cell sizes.
 
     Simulates the sampling process directly: draw the number of missed positives in
-    each group from its binomial, apply the two-proportion z-test with unpooled
+    each group from its binomial, apply the two-proportion z-test with pooled
     standard error, and count rejections. Cells where either group has no positives
     have zero power by construction.
 
@@ -154,8 +210,8 @@ def simulate_power(
     x_b = rng.binomial(n_b, p_b, size=replicates)
     hat_a, hat_b = x_a / n_a, x_b / n_b
 
-    # Unpooled standard error matches the interval-based inference used downstream.
-    se = np.sqrt(hat_a * (1 - hat_a) / n_a + hat_b * (1 - hat_b) / n_b)
+    pooled = (x_a + x_b) / (n_a + n_b)
+    se = np.sqrt(pooled * (1 - pooled) * (1 / n_a + 1 / n_b))
     with np.errstate(divide="ignore", invalid="ignore"):
         z = np.where(se > 0, (hat_a - hat_b) / se, 0.0)
     critical = stats.norm.ppf(1 - alpha / 2)
@@ -202,29 +258,32 @@ def minimum_detectable_effect(
         raise PowerError(f"baseline must lie in (0, 1), got {baseline}")
     rng = rng or np.random.default_rng()
 
-    # The alternative moves toward whichever boundary allows the larger excursion.
-    span = max(baseline, 1 - baseline)
-    direction = 1.0 if (1 - baseline) >= baseline else -1.0
+    span = min(baseline, 1 - baseline) * 0.999
 
-    def power_at(delta: float) -> float:
-        other = baseline + direction * delta
+    def power_at(delta: float, direction: float) -> float:
         return simulate_power(
-            n_a, n_b, baseline, other, alpha=alpha, replicates=replicates, rng=rng
+            n_a, n_b, baseline, baseline + direction * delta,
+            alpha=alpha, replicates=replicates, rng=rng,
         )
 
-    if power_at(span * 0.999) < target_power:
-        return float("nan")  # not detectable even at the extreme
+    def search(direction: float) -> float:
+        if power_at(span, direction) < target_power:
+            return float("nan")
+        low, high = 0.0, span
+        for _ in range(max_iterations):
+            if high - low < tolerance:
+                break
+            mid = (low + high) / 2
+            if power_at(mid, direction) >= target_power:
+                high = mid
+            else:
+                low = mid
+        return float(high)
 
-    low, high = 0.0, span * 0.999
-    for _ in range(max_iterations):
-        if high - low < tolerance:
-            break
-        mid = (low + high) / 2
-        if power_at(mid) >= target_power:
-            high = mid
-        else:
-            low = mid
-    return float(high)
+    up, down = search(1.0), search(-1.0)
+    if np.isnan(up) or np.isnan(down):
+        return float("nan")
+    return max(up, down)
 
 
 # --------------------------------------------------------------------------- #
@@ -259,6 +318,8 @@ def cell_positive_counts(
     if exposure not in cohort.columns:
         raise PowerError(f"cohort has no {exposure!r} column")
     adjust_for = adjust_for or []
+    if "age_band" in adjust_for and "age_band" not in cohort.columns:
+        cohort = add_age_band(cohort)
     if "age_group" in adjust_for and "age_group" not in cohort.columns:
         cohort = add_age_group(cohort, age_threshold or DEFAULT_AGE_THRESHOLD)
     site = site or (cohort["site"].iloc[0] if "site" in cohort.columns and len(cohort) else None)
@@ -281,7 +342,7 @@ def cell_positive_counts(
             "n_a": len(arm_a),
             "n_b": len(arm_b),
         }
-        
+       
         for column in adjust_for:
             if column not in positives.columns:
                 continue

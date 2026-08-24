@@ -1,3 +1,5 @@
+"""Config loader tests, including the hash invariants artifact-tracking depends on."""
+
 from __future__ import annotations
 
 import copy
@@ -310,3 +312,149 @@ class TestScopedHashes:
         raw["analysis"]["bootstrap"]["replicates"] = 5000
         after = load_config(write(tmp_path / "b", raw))
         assert after.config_hash != before.config_hash
+
+
+class TestStrataAgreeAcrossSections:
+    """The gate, the positivity check and the standardisation share one partition."""
+
+    def test_the_real_config_agrees(self):
+        cfg = load_config(REAL)
+        strata = tuple(cfg.analysis["adjust_for"])
+        assert tuple(cfg.analysis["positivity"]["strata"]) == strata
+        assert tuple(cfg.analysis["standardization"]["strata"]) == strata
+
+    def test_positivity_drift_is_refused(self, tmp_path, raw):
+        raw["analysis"]["positivity"]["strata"] = ["age_group", "sex"]
+        with pytest.raises(ConfigError, match="same strata"):
+            load_config(write(tmp_path, raw))
+
+    def test_standardisation_drift_is_refused(self, tmp_path, raw):
+        raw["analysis"]["standardization"]["strata"] = ["age_group", "sex"]
+        with pytest.raises(ConfigError, match="same strata"):
+            load_config(write(tmp_path, raw))
+
+    def test_they_match_the_fairness_default(self):
+        from pxr.stats.fairness import DEFAULT_ADJUSTMENT_STRATA
+
+        cfg = load_config(REAL)
+        assert tuple(cfg.analysis["adjust_for"]) == DEFAULT_ADJUSTMENT_STRATA
+
+
+class TestExposureIsWellFormed:
+    """The exposure is a two-level acquisition contrast, not an adjustment."""
+
+    def test_the_exposure_cannot_adjust_for_itself(self, tmp_path, raw):
+        for section in ("positivity", "standardization"):
+            raw["analysis"][section]["strata"] = ["view", "sex"]
+        raw["analysis"]["adjust_for"] = ["view", "sex"]
+        with pytest.raises(ConfigError, match="adjustment variables"):
+            load_config(write(tmp_path, raw))
+
+    def test_exactly_two_levels_are_required(self, tmp_path, raw):
+        raw["analysis"]["exposure_levels"] = ["PA", "AP", "LATERAL"]
+        with pytest.raises(ConfigError, match="exactly two levels"):
+            load_config(write(tmp_path, raw))
+
+    def test_one_level_is_refused(self, tmp_path, raw):
+        raw["analysis"]["exposure_levels"] = ["AP"]
+        with pytest.raises(ConfigError, match="exactly two levels"):
+            load_config(write(tmp_path, raw))
+
+    def test_the_real_config_is_well_formed(self):
+        cfg = load_config(REAL)
+        assert cfg.analysis["exposure"] == "view"
+        assert len(cfg.analysis["exposure_levels"]) == 2
+
+
+class TestEquivalenceMarginIsSmallerThanTheEffect:
+    """A negligible shift cannot exceed the disparity called consequential."""
+
+    def test_the_real_config_satisfies_it(self):
+        cfg = load_config(REAL)
+        assert (cfg.analysis["outcomes"]["independence_margin"]
+                < cfg.analysis["power"]["meaningful_effect"])
+
+    def test_an_equal_margin_is_refused(self, tmp_path, raw):
+        raw["analysis"]["outcomes"]["independence_margin"] = \
+            raw["analysis"]["power"]["meaningful_effect"]
+        with pytest.raises(ConfigError, match="must be smaller"):
+            load_config(write(tmp_path, raw))
+
+    def test_a_larger_margin_is_refused(self, tmp_path, raw):
+        raw["analysis"]["outcomes"]["independence_margin"] = 0.10
+        raw["analysis"]["power"]["meaningful_effect"] = 0.06
+        with pytest.raises(ConfigError, match="must be smaller"):
+            load_config(write(tmp_path, raw))
+
+
+class TestExposureOrderingIsFixed:
+    """Reversing the levels would flip the sign of every gap, silently."""
+
+    def test_the_real_config_has_the_reference_first(self):
+        assert load_config(REAL).exposure_levels == ("PA", "AP")
+
+    def test_reversed_levels_are_refused(self, tmp_path, raw):
+        raw["analysis"]["exposure_levels"] = ["AP", "PA"]
+        with pytest.raises(ConfigError, match="reference must come first"):
+            load_config(write(tmp_path, raw))
+
+    def test_the_message_names_the_endpoint(self, tmp_path, raw):
+        raw["analysis"]["exposure_levels"] = ["AP", "PA"]
+        with pytest.raises(ConfigError, match="FNR_AP - FNR_PA"):
+            load_config(write(tmp_path, raw))
+
+
+class TestAdjustmentAccessors:
+    """Modules take the strata from the config, not their own copies."""
+
+    def test_exposure_accessors(self):
+        cfg = load_config(REAL)
+        assert cfg.exposure == "view"
+        assert cfg.exposure_levels == ("PA", "AP")
+
+    def test_adjustment_strata(self):
+        from pxr.stats.fairness import DEFAULT_ADJUSTMENT_STRATA
+
+        assert load_config(REAL).adjustment_strata == DEFAULT_ADJUSTMENT_STRATA
+
+    def test_age_bands_match_both_modules(self):
+        from pxr.stats.fairness import DEFAULT_AGE_BANDS as fairness_bands
+        from pxr.stats.power import DEFAULT_AGE_BANDS as power_bands
+
+        bands = load_config(REAL).age_bands
+        assert bands == fairness_bands == power_bands
+
+    def test_band_labels_are_derived_not_duplicated(self):
+        from pxr.stats.fairness import DEFAULT_AGE_BAND_LABELS
+
+        assert load_config(REAL).age_band_labels == DEFAULT_AGE_BAND_LABELS
+
+    def test_labels_follow_a_change_in_the_edges(self, tmp_path, raw):
+        raw["analysis"]["positivity"]["age_bands"] = [18, 50, 121]
+        cfg = load_config(write(tmp_path, raw))
+        assert cfg.age_band_labels == ("18-49", "50+")
+
+
+class TestSplitHashIsNotTheFingerprint:
+    """Identical settings do not guarantee identical patient membership."""
+
+    def test_the_docstring_points_at_the_fingerprint(self):
+        assert "split_fingerprint" in type(load_config(REAL)).split_hash.__doc__
+
+    def test_they_are_different_values(self):
+        import numpy as np
+        import pandas as pd
+
+        from pxr.data.splits import assign_folds, split_fingerprint
+
+        cfg = load_config(REAL)
+        rng = np.random.default_rng(0)
+        cohort = pd.DataFrame({
+            "patient_id": [f"p{i}" for i in range(500)],
+            "site": "mimic-cxr",
+            "view": rng.choice(["AP", "PA"], 500),
+            "sex": rng.choice(["Female", "Male"], 500),
+        })
+        assigned = assign_folds(cohort, is_training_site=True,
+                                stratify_by=["view", "sex"], seed=42)
+        assert split_fingerprint(assigned) != cfg.split_hash

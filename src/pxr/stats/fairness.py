@@ -31,6 +31,7 @@ __all__ = [
     "standardised_gap",
     "interaction_model",
     "holm_correct",
+    "two_proportion_test",
     "benjamini_hochberg",
 ]
 
@@ -519,7 +520,7 @@ def _legacy_delta_gap(
     for _ in range(replicates):
         order = rng.integers(0, n_positive, n_positive)
         r, st = _gaps_from_arrays(arrays, order, reference)
-       
+    
         if np.isnan(r) or np.isnan(st):
             discarded += 1
             continue
@@ -923,7 +924,7 @@ def analyse_acquisition(
 
 
 # --------------------------------------------------------------------------- #
-# Interaction (supplementary)
+# Interaction 
 # --------------------------------------------------------------------------- #
 
 
@@ -1017,6 +1018,75 @@ def interaction_model(
 # --------------------------------------------------------------------------- #
 # Multiplicity
 # --------------------------------------------------------------------------- #
+
+
+def two_proportion_test(
+    frame: pd.DataFrame,
+    label: str,
+    *,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    ci: float = 0.95,
+) -> dict:
+    """Two-sided test of the raw AP-PA false-negative rate difference.
+
+    A pre-specified test of the confirmatory quantity, so multiplicity can be
+    controlled without inverting a percentile interval through a normal quantile.
+    Uses the pooled-variance normal approximation for a difference in
+    proportions, computed among disease-positive patients.
+
+    Returns
+    -------
+    dict
+        ``n_a``, ``n_b``, ``rate_a``, ``rate_b``, ``difference``, ``z``,
+        ``p_value``, ``ci_low``, ``ci_high``.
+
+    Raises
+    ------
+    FairnessError
+        If either arm has no disease-positive patients.
+    """
+    from scipy.stats import norm
+
+    truth, predicted = f"{label}_true", f"{label}_predicted"
+    if truth not in frame.columns or predicted not in frame.columns:
+        raise FairnessError(f"frame lacks {truth} or {predicted}")
+
+    reference, exposed = levels
+    positives = frame[frame[truth] == 1]
+    arms = {}
+    for name in (reference, exposed):
+        arm = positives[positives[view_col] == name]
+        if arm.empty:
+            raise FairnessError(f"{label}: no positive patients in the {name} arm")
+        arms[name] = ((arm[predicted] == 0).sum(), len(arm))
+
+    misses_a, n_a = arms[reference]
+    misses_b, n_b = arms[exposed]
+    rate_a, rate_b = misses_a / n_a, misses_b / n_b
+    pooled = (misses_a + misses_b) / (n_a + n_b)
+    se = np.sqrt(pooled * (1 - pooled) * (1 / n_a + 1 / n_b))
+
+    if se == 0:
+        z, p_value = 0.0, 1.0
+    else:
+        z = (rate_b - rate_a) / se
+        p_value = float(2 * norm.sf(abs(z)))
+
+    # Unpooled variance for the interval; pooled is used for the test only.
+    se_unpooled = np.sqrt(
+        rate_a * (1 - rate_a) / n_a + rate_b * (1 - rate_b) / n_b
+    )
+    half = float(norm.ppf(0.5 + ci / 2) * se_unpooled)
+    difference = float(rate_b - rate_a)
+
+    return {
+        "n_a": int(n_a), "n_b": int(n_b),
+        "rate_a": float(rate_a), "rate_b": float(rate_b),
+        "difference": difference,
+        "z": float(z), "p_value": p_value,
+        "ci_low": difference - half, "ci_high": difference + half,
+    }
 
 
 def holm_correct(p_values: list[float], alpha: float = 0.05) -> pd.DataFrame:

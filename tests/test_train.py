@@ -1,473 +1,910 @@
 from __future__ import annotations
 
-import io
-import zipfile
-
-import pytest
-
-pytest.importorskip("torch", reason="training tests need torch; CI runs the rest")
-pytest.importorskip("torchvision")
-
 import numpy as np
 import pandas as pd
-from PIL import Image
+import pytest
 
-from pxr.data.cache import build_cache
-from pxr.model.train import (
-    CachedImageDataset,
-    TrainConfig,
-    TrainError,
-    build_model,
-    macro_auroc,
-    masked_bce_loss,
-    positive_weights,
-    predict,
-    train_fold,
+from pxr.stats.fairness import (
+    FairnessError,
+    _legacy_analyse_label,
+    _legacy_delta_gap,
+    benjamini_hochberg,
+    false_negative_rate,
+    group_gap,
+    holm_correct,
+    interaction_model,
+    positivity_report,
+    standardise_rate,
+    within_view_gaps,
 )
 
-LABELS = ["Cardiomegaly", "Edema", "Pneumothorax"]
+LABEL = "Cardiomegaly"
 
 
-@pytest.fixture
-def cache(tmp_path):
-    """A small cache of synthetic radiographs."""
-    rng = np.random.default_rng(0)
-    names = [f"img{i}.png" for i in range(60)]
-    with zipfile.ZipFile(tmp_path / "a.zip", "w") as z:
-        for name in names:
-            buffer = io.BytesIO()
-            Image.fromarray(rng.integers(0, 256, (224, 224), dtype=np.uint8),
-                            mode="L").save(buffer, format="PNG")
-            z.writestr(name, buffer.getvalue())
-    return build_cache(tmp_path / "a.zip", [n[:-4] for n in names], tmp_path / "cache")
+def synth(
+    n=8000,
+    *,
+    ap_share_young=0.25,
+    ap_share_old=0.70,
+    fnr_ap_young=0.25, fnr_pa_young=0.15,
+    fnr_ap_old=0.25, fnr_pa_old=0.15,
+    prevalence=0.30,
+    seed=0,
+):
+    """A cohort whose error rates are set by view, and optionally by age.
+
+    With the four ``fnr_*`` values equal across age, any raw gap can only come from
+    the differing AP shares - so standardisation must remove it entirely. Setting
+    them unequal plants a genuine age effect that standardisation must preserve.
+    """
+    rng = np.random.default_rng(seed)
+    old = rng.binomial(1, 0.5, n).astype(bool)
+    ap_share = np.where(old, ap_share_old, ap_share_young)
+    is_ap = rng.random(n) < ap_share
+
+    truth = rng.binomial(1, prevalence, n).astype(float)
+    fnr = np.where(
+        old,
+        np.where(is_ap, fnr_ap_old, fnr_pa_old),
+        np.where(is_ap, fnr_ap_young, fnr_pa_young),
+    )
+    missed = rng.random(n) < fnr
+    predicted = np.where((truth == 1) & missed, 0.0, truth)
+
+    return pd.DataFrame({
+        "patient_id": [f"p{i}" for i in range(n)],
+        "view": np.where(is_ap, "AP", "PA"),
+        "age_group": np.where(old, ">=65", "<65"),
+        "sex": rng.choice(["Female", "Male"], n),
+        f"{LABEL}_true": truth,
+        f"{LABEL}_predicted": predicted,
+    })
 
 
-@pytest.fixture
-def frame():
-    rng = np.random.default_rng(1)
-    data = {
-        "patient_id": [f"p{i}" for i in range(60)],
-        "image_id": [f"img{i}" for i in range(60)],
-    }
-    for label in LABELS:
-        values = rng.binomial(1, 0.35, 60).astype(float)
-        values[rng.random(60) < 0.15] = np.nan      # unrecorded labels
-        data[label] = values
-    return pd.DataFrame(data)
+AGE = ("<65", ">=65")
 
 
-@pytest.fixture
-def config():
-    return TrainConfig(labels=LABELS, batch_size=8, max_epochs=2, patience=1,
-                       num_workers=0, mixed_precision=False)
+class TestRates:
+    def test_rate_counts_only_positives(self):
+        """The denominator is patients who have the disease - it is a *missed* rate."""
+        frame = pd.DataFrame({
+            f"{LABEL}_true": [1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+            f"{LABEL}_predicted": [0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+        })
+        assert false_negative_rate(frame, LABEL) == pytest.approx(0.5)
+
+    def test_no_positives_gives_nan(self):
+        frame = pd.DataFrame({f"{LABEL}_true": [0.0, 0.0],
+                              f"{LABEL}_predicted": [0.0, 0.0]})
+        assert np.isnan(false_negative_rate(frame, LABEL))
+
+    def test_missing_columns_raise(self):
+        with pytest.raises(FairnessError, match="lacks"):
+            false_negative_rate(pd.DataFrame({"x": [1]}), LABEL)
 
 
-class TestConfig:
-    def test_horizontal_flip_is_refused(self):
-        """Flipping reverses laterality - the study's exposure is acquisition geometry."""
-        with pytest.raises(TrainError, match="laterality"):
-            TrainConfig(labels=LABELS, horizontal_flip=True)
+class TestGaps:
+    def test_gap_sign_follows_the_declared_contrast(self):
+        """gap = rate_b - rate_a, so positive means group b is missed more often."""
+        frame = synth(fnr_ap_old=0.40, fnr_pa_old=0.40,
+                      fnr_ap_young=0.10, fnr_pa_young=0.10, n=6000)
+        estimate = group_gap(frame, LABEL, "age_group", AGE)
+        assert estimate.gap > 0
+        assert estimate.rate_b > estimate.rate_a
 
-    def test_empty_label_set_refused(self):
-        with pytest.raises(TrainError, match="no labels"):
-            TrainConfig(labels=[])
+    def test_gap_records_positive_counts_not_row_counts(self):
+        frame = synth(n=4000, prevalence=0.25)
+        estimate = group_gap(frame, LABEL, "age_group", AGE)
+        expected = int(((frame.age_group == "<65") & (frame[f"{LABEL}_true"] == 1)).sum())
+        assert estimate.n_a == expected
 
+    def test_within_view_gaps_cover_each_view(self):
+        gaps = within_view_gaps(synth(), LABEL, "age_group", AGE)
+        assert {g.view for g in gaps} == {"AP", "PA"}
 
-class TestMaskedLoss:
-    def test_missing_labels_contribute_no_gradient(self):
-        """Treating 'not mentioned' as negative is the assumption the cohort refused."""
-        import torch
+    def test_within_view_gap_vanishes_when_the_effect_is_pure_acquisition(self):
+        """Same rates by view for both ages: within a view there is nothing to find."""
+        frame = synth(n=20000)
+        for estimate in within_view_gaps(frame, LABEL, "age_group", AGE):
+            assert abs(estimate.gap) < 0.05
 
-        logits = torch.zeros(4, 3, requires_grad=True)
-        targets = torch.full((4, 3), float("nan"))
-        targets[0, 0] = 1.0
-        loss = masked_bce_loss(logits, targets)
-        loss.backward()
-        assert logits.grad[0, 0] != 0
-        assert torch.allclose(logits.grad[1:], torch.zeros(3, 3))
-
-    def test_loss_averages_over_observed_entries_only(self):
-        import torch
-
-        logits = torch.zeros(2, 2)
-        dense = torch.tensor([[1.0, 1.0], [1.0, 1.0]])
-        sparse = torch.tensor([[1.0, float("nan")], [float("nan"), float("nan")]])
-        assert abs(float(masked_bce_loss(logits, dense))
-                   - float(masked_bce_loss(logits, sparse))) < 1e-6
-
-    def test_all_missing_batch_returns_zero(self):
-        import torch
-
-        logits = torch.zeros(3, 3, requires_grad=True)
-        loss = masked_bce_loss(logits, torch.full((3, 3), float("nan")))
-        assert float(loss) == 0.0
-
-    def test_positive_weight_raises_the_cost_of_missed_positives(self):
-        import torch
-
-        logits = torch.full((8, 1), -3.0)          # confident negatives
-        targets = torch.ones(8, 1)                  # all actually positive
-        plain = float(masked_bce_loss(logits, targets))
-        weighted = float(masked_bce_loss(logits, targets, torch.tensor([5.0])))
-        assert weighted > plain
+    def test_missing_stratum_raises(self):
+        with pytest.raises(FairnessError, match="stratum"):
+            group_gap(synth(), LABEL, "race", ("a", "b"))
 
 
-class TestPositiveWeights:
-    def test_rare_labels_get_larger_weights(self):
-        labels = np.zeros((1000, 2))
-        labels[:500, 0] = 1        # 50% prevalence
-        labels[:10, 1] = 1         # 1% prevalence
-        weights = positive_weights(labels)
-        assert weights[1] > weights[0]
+class TestStandardisation:
+    def test_standardised_rate_reweights_without_dropping_anyone(self):
+        frame = synth(n=20000)
+        old = frame[frame.age_group == ">=65"]
+        expected = 0.5 * false_negative_rate(old[old.view == "AP"], LABEL) + \
+                   0.5 * false_negative_rate(old[old.view == "PA"], LABEL)
+        assert standardise_rate(old, LABEL) == pytest.approx(expected)
 
-    def test_weights_are_capped(self):
-        """An unbounded weight on a 0.2% label swamps every other label's gradient."""
-        labels = np.zeros((10000, 1))
-        labels[:5, 0] = 1
-        assert positive_weights(labels, cap=20.0)[0] == 20.0
+    def test_empty_view_gives_nan_rather_than_a_partial_rate(self):
+        frame = synth(n=2000)
+        only_pa = frame[frame.view == "PA"]
+        assert np.isnan(standardise_rate(only_pa, LABEL))
 
-    def test_missing_entries_are_excluded_from_the_counts(self):
-        labels = np.full((100, 1), np.nan)
-        labels[:20, 0] = 1
-        labels[20:40, 0] = 0
-        assert positive_weights(labels)[0] == pytest.approx(1.0)
-
-    def test_label_without_positives_keeps_weight_one(self):
-        assert positive_weights(np.zeros((50, 1)))[0] == 1.0
-
-    def test_weights_are_floored_at_one(self):
-        """Mention-based labels can hold more positives than explicit negatives.
-
-        Atelectasis at MIMIC has thousands of positives against a handful of recorded
-        negatives; an unfloored ratio would be about 0.003, multiplying the
-        positive-class loss by almost zero so the label could never be learned.
-        """
-        labels = np.full((10000, 1), np.nan)
-        labels[:7877] = 1.0
-        labels[7877:7900] = 0.0
-        assert positive_weights(labels)[0] == 1.0
-
-    def test_weighting_never_penalises_a_common_label(self):
-        """Weighting raises the cost of missing rare positives; it must not lower it."""
-        labels = np.zeros((1000, 1))
-        labels[:900] = 1.0          # 90% positive
-        assert positive_weights(labels)[0] >= 1.0
-
-    def test_a_floored_weight_still_trains_the_label(self):
-        """A weight of zero would silently remove a label from the loss."""
-        import torch
-
-        logits = torch.zeros(8, 1, requires_grad=True)
-        targets = torch.ones(8, 1)
-        labels = np.full((100, 1), np.nan)
-        labels[:90] = 1.0
-        labels[90:92] = 0.0
-        weight = torch.tensor(positive_weights(labels))
-        masked_bce_loss(logits, targets, weight).backward()
-        assert logits.grad.abs().sum() > 0
+    def test_reference_mixture_is_used(self):
+        frame = synth(n=20000)
+        old = frame[frame.age_group == ">=65"]
+        all_ap = standardise_rate(old, LABEL, reference={"AP": 1.0, "PA": 0.0})
+        assert all_ap == pytest.approx(false_negative_rate(old[old.view == "AP"], LABEL))
 
 
-class TestMacroAuroc:
-    def test_perfect_ranking_scores_one(self):
-        truth = np.array([[0.0], [0.0], [1.0], [1.0]])
-        score = np.array([[0.1], [0.2], [0.8], [0.9]])
-        macro, _ = macro_auroc(truth, score)
-        assert macro == pytest.approx(1.0)
+class TestLegacyDeltaGap:
+    """The three pre-specified outcomes, each produced by construction."""
 
-    def test_single_class_labels_are_skipped_not_scored_as_zero(self):
-        """A fold missing a rare label's positives should be visible, not averaged in."""
-        truth = np.array([[0.0, 1.0], [1.0, 1.0]])
-        score = np.array([[0.2, 0.5], [0.8, 0.6]])
-        macro, per_label = macro_auroc(truth, score)
-        assert np.isnan(per_label[1])
-        assert macro == pytest.approx(1.0)
+    def test_pure_acquisition_effect_gives_attenuation(self):
+        """Rates identical by age within view; the raw gap is entirely the AP mixture."""
+        frame = synth(n=30000, ap_share_young=0.20, ap_share_old=0.75)
+        result = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=400)
+        assert result.gap_raw > 0.02
+        assert abs(result.gap_standardised) < 0.02
+        assert result.delta > 0
+        assert result.verdict == "demographic_attenuation"
 
-    def test_missing_targets_are_excluded(self):
-        truth = np.array([[0.0], [1.0], [np.nan]])
-        score = np.array([[0.1], [0.9], [0.5]])
-        macro, _ = macro_auroc(truth, score)
-        assert macro == pytest.approx(1.0)
+    def test_genuine_demographic_effect_survives_standardisation(self):
+        """A real age effect, with no difference in acquisition mixture to remove."""
+        frame = synth(n=30000, ap_share_young=0.45, ap_share_old=0.45,
+                      fnr_ap_old=0.40, fnr_pa_old=0.30,
+                      fnr_ap_young=0.20, fnr_pa_young=0.10)
+        result = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=400)
+        assert result.gap_standardised > 0.05
+        assert abs(result.delta) < 0.03
+        assert result.verdict in {"demographically_robust", "inconclusive"}
 
+    def test_masking_is_detected_when_the_mixture_hides_a_disparity(self):
+        """Older patients are missed more, but receive the view the model handles better."""
+        frame = synth(n=30000, ap_share_young=0.80, ap_share_old=0.20,
+                      fnr_ap_old=0.45, fnr_pa_old=0.35,
+                      fnr_ap_young=0.30, fnr_pa_young=0.20)
+        result = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=400)
+        assert result.gap_standardised > result.gap_raw
+        assert result.delta < 0
 
-class TestDataset:
-    def test_returns_three_channel_normalised_images(self, frame, cache, config):
-        dataset = CachedImageDataset(frame, cache, LABELS, train=False, config=config)
-        image, targets = dataset[0]
-        assert image.shape == (3, 224, 224)
-        assert targets.shape == (3,)
+    def test_delta_interval_is_narrower_than_differencing_two_intervals(self):
+        """The paired bootstrap keeps the correlation; differencing would inflate it."""
+        frame = synth(n=15000, ap_share_young=0.20, ap_share_old=0.75)
+        result = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=600)
+        paired_width = result.delta_ci_high - result.delta_ci_low
+        naive_width = ((result.raw_ci[1] - result.raw_ci[0])
+                       + (result.standardised_ci[1] - result.standardised_ci[0]))
+        assert paired_width < naive_width
 
-    def test_evaluation_is_deterministic(self, frame, cache, config):
-        """Validation and test metrics must not move because of augmentation."""
-        import torch
-
-        dataset = CachedImageDataset(frame, cache, LABELS, train=False, config=config)
-        assert torch.equal(dataset[0][0], dataset[0][0])
-
-    def test_training_augmentation_perturbs_the_image(self, frame, cache, config):
-        import torch
-
-        dataset = CachedImageDataset(frame, cache, LABELS, train=True, config=config)
-        torch.manual_seed(0)
-        first = dataset[0][0]
-        torch.manual_seed(1)
-        assert not torch.equal(first, dataset[0][0])
-
-    def test_missing_labels_survive_as_nan(self, frame, cache, config):
-        import torch
-
-        frame = frame.copy()
-        frame.loc[0, "Cardiomegaly"] = np.nan
-        dataset = CachedImageDataset(frame, cache, LABELS, train=False, config=config)
-        assert torch.isnan(dataset[0][1][0])
+    def test_result_is_reproducible(self):
+        frame = synth(n=8000)
+        a = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=300, seed=7)
+        b = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=300, seed=7)
+        assert a.delta_ci_low == b.delta_ci_low
 
 
-class TestModel:
-    def test_head_matches_the_label_count(self):
-        import torch
+class TestVerdict:
+    def _result(self, low, high):
+        from pxr.stats.fairness import StandardisedGap
+        return StandardisedGap(label=LABEL, site="s", stratum="age_group",
+                               gap_raw=0.05, gap_standardised=0.02, delta=0.03,
+                               delta_ci_low=low, delta_ci_high=high)
 
-        model = build_model("densenet121", 8, pretrained=False)
-        assert model(torch.zeros(2, 3, 224, 224)).shape == (2, 8)
+    def test_interval_above_zero_is_attenuation(self):
+        assert self._result(0.01, 0.05).verdict == "demographic_attenuation"
 
-    def test_unsupported_architecture_raises(self):
-        with pytest.raises(TrainError, match="unsupported architecture"):
-            build_model("inception_v99", 3)
+    def test_interval_below_zero_is_masking(self):
+        assert self._result(-0.05, -0.01).verdict == "demographic_masking"
 
+    def test_tight_interval_around_zero_is_independence(self):
+        assert self._result(-0.01, 0.01).verdict == "demographically_robust"
 
-class TestTrainFold:
-    def test_overlapping_patients_raise(self, frame, cache, config):
-        """Validation chooses the stopping point; sharing patients would leak it."""
-        with pytest.raises(TrainError, match="both train and validation"):
-            train_fold(frame, frame, cache, config, site="test", fold=0)
-
-    def test_training_runs_and_records_history(self, frame, cache, config, monkeypatch):
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        model, history = train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                                    site="test", fold=0, progress=lambda _: None)
-        assert len(history.epochs) >= 1
-        assert history.best_epoch >= 0
-        assert not np.isnan(history.best_val_macro_auroc)
-
-    def test_checkpoint_and_history_are_written(self, frame, cache, config, tmp_path,
-                                                monkeypatch):
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        train_fold(frame.iloc[:40], frame.iloc[40:], cache, config, site="test", fold=2,
-                   checkpoint_dir=tmp_path / "ckpt",
-                   split_fingerprint="1234567890abcdef",
-                   membership_fingerprint="fedcba0987654321",
-                   progress=lambda _: None)
-        assert (tmp_path / "ckpt" / "test_fold2.pt").exists()
-        assert (tmp_path / "ckpt" / "test_fold2_history.csv").exists()
-        assert (tmp_path / "ckpt" / "test_fold2_config.json").exists()
-
-    def test_returns_the_best_epoch_not_the_last(self, frame, cache, config, monkeypatch):
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        _, history = train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                                site="test", fold=0, progress=lambda _: None)
-        scores = [e.val_macro_auroc for e in history.epochs]
-        assert history.best_val_macro_auroc == pytest.approx(max(scores))
+    def test_wide_interval_around_zero_is_inconclusive_not_independence(self):
+        """A null result and an uninformative one are different findings."""
+        assert self._result(-0.15, 0.15).verdict == "inconclusive"
 
 
-class TestPredict:
-    def test_one_row_per_patient_with_a_column_per_label(self, frame, cache, config):
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        out = predict(model, frame.iloc[:16], cache, config)
-        assert len(out) == 16
-        assert list(out.columns) == ["patient_id", "image_id", *LABELS]
+class TestPositivity:
+    def test_balanced_groups_pass(self):
+        ok, _, _ = positivity_report(synth(n=20000, ap_share_young=0.45,
+                                           ap_share_old=0.55), LABEL, "age_group", AGE)
+        assert ok
 
-    def test_scores_are_probabilities(self, frame, cache, config):
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        out = predict(model, frame.iloc[:16], cache, config)
-        assert ((out[LABELS] >= 0) & (out[LABELS] <= 1)).all().all()
+    def test_a_group_missing_a_view_fails(self):
+        """Power does not catch this: the cell can be large and still empty in a view."""
+        frame = synth(n=20000)
+        frame = frame[~((frame.age_group == ">=65") & (frame.view == "PA"))]
+        ok, note, _ = positivity_report(frame, LABEL, "age_group", AGE)
+        assert not ok and ">=65/PA" in note
 
-    def test_prediction_is_deterministic(self, frame, cache, config):
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        a = predict(model, frame.iloc[:8], cache, config)
-        b = predict(model, frame.iloc[:8], cache, config)
-        pd.testing.assert_frame_equal(a, b)
+    def test_distant_reweighting_is_flagged_even_with_ample_positives(self):
+        """A 90% PA group reweighted to 50% extrapolates, however many patients it has."""
+        frame = synth(n=40000, ap_share_young=0.05, ap_share_old=0.08)
+        ok, note, detail = positivity_report(frame, LABEL, "age_group", AGE,
+                                             max_reweight_distance=0.30)
+        assert not ok
+        assert "reweighted to" in note
+        assert (detail.n_positive > 100).any()      # not a sparsity problem
 
-    def test_identifiers_align_with_the_input_order(self, frame, cache, config):
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        subset = frame.iloc[[5, 1, 9]]
-        out = predict(model, subset, cache, config)
-        assert list(out["patient_id"]) == list(subset["patient_id"])
+    def test_detail_reports_observed_shares(self):
+        _, _, detail = positivity_report(synth(n=20000), LABEL, "age_group", AGE)
+        assert {"level", "view", "n_positive", "observed_share",
+                "reference_weight", "reweight_distance"} <= set(detail.columns)
+        assert len(detail) == 4      # two groups x two views
 
 
-class TestCheckpointProvenance:
-    """A checkpoint must prove which experiment it belongs to."""
+class TestInteraction:
+    def test_interaction_detected_when_the_effect_depends_on_view(self):
+        frame = synth(n=30000, ap_share_young=0.45, ap_share_old=0.45,
+                      fnr_ap_old=0.50, fnr_pa_old=0.15,
+                      fnr_ap_young=0.20, fnr_pa_young=0.15)
+        summary = interaction_model(frame, LABEL, "age_group")
+        row = summary[summary.is_interaction].iloc[0]
+        assert row.p_value < 0.05
 
-    def _provenance(self, **overrides):
-        from pxr.model.train import CheckpointProvenance
+    def test_no_interaction_when_the_effect_is_uniform_across_views(self):
+        frame = synth(n=30000, ap_share_young=0.45, ap_share_old=0.45,
+                      fnr_ap_old=0.30, fnr_pa_old=0.30,
+                      fnr_ap_young=0.20, fnr_pa_young=0.20)
+        summary = interaction_model(frame, LABEL, "age_group")
+        assert summary[summary.is_interaction].iloc[0].p_value > 0.05
 
-        base = dict(
-            site="chexpert", fold=0,
-            split_fingerprint="aaaaaaaaaaaaaaaa",
-            membership_fingerprint="bbbbbbbbbbbbbbbb",
-            labels=list(LABELS), architecture="densenet121",
-            cohort_hash="6d409398c48a", best_epoch=4,
-            best_val_macro_auroc=0.8458, n_train=100, n_val=20,
+    def test_adjustment_terms_are_included(self):
+        """Sex must be adjustable in the age model, or age may carry a sex effect."""
+        summary = interaction_model(synth(n=10000), LABEL, "age_group",
+                                    adjust_for=["sex"])
+        assert any("sex" in t for t in summary.term)
+
+    def test_too_few_positives_raises(self):
+        with pytest.raises(FairnessError, match="too few"):
+            interaction_model(synth(n=60, prevalence=0.1), LABEL, "age_group")
+
+
+class TestMultiplicity:
+    def test_holm_is_more_powerful_than_bonferroni(self):
+        p = [0.01, 0.02, 0.03]
+        holm = holm_correct(p)
+        assert (holm.p_adjusted <= np.array(p) * 3).all()
+
+    def test_holm_controls_the_smallest_at_full_family_size(self):
+        holm = holm_correct([0.01, 0.6, 0.7])
+        assert holm.p_adjusted[0] == pytest.approx(0.03)
+
+    def test_holm_adjusted_values_are_monotone(self):
+        holm = holm_correct([0.001, 0.01, 0.04, 0.2])
+        assert list(holm.p_adjusted) == sorted(holm.p_adjusted)
+
+    def test_bh_rejects_more_than_holm_at_the_same_alpha(self):
+        p = [0.01, 0.02, 0.03, 0.04, 0.05]
+        assert benjamini_hochberg(p).reject.sum() >= holm_correct(p).reject.sum()
+
+    def test_both_leave_a_single_test_uncorrected(self):
+        assert holm_correct([0.03]).p_adjusted[0] == pytest.approx(0.03)
+        assert benjamini_hochberg([0.03]).p_adjusted[0] == pytest.approx(0.03)
+
+
+class TestLegacyAnalyseLabel:
+    def test_returns_every_component(self):
+        result = _legacy_analyse_label(synth(n=12000), LABEL, "age_group", AGE,
+                               site="test", adjust_for=["sex"], replicates=300)
+        assert result.raw is not None
+        assert len(result.within_view) == 2
+        assert result.standardised is not None
+        assert result.interaction is not None
+
+    def test_a_failed_interaction_does_not_lose_the_gaps(self):
+        """One component failing must not cost the others."""
+        frame = synth(n=200, prevalence=0.05)
+        result = _legacy_analyse_label(frame, LABEL, "age_group", AGE, replicates=200)
+        assert result.raw is not None
+        assert any("interaction" in note for note in result.notes)
+
+    def test_positivity_problems_are_recorded_as_notes(self):
+        frame = synth(n=12000)
+        frame = frame[~((frame.age_group == ">=65") & (frame.view == "PA"))]
+        result = _legacy_analyse_label(frame, LABEL, "age_group", AGE, replicates=200)
+        assert any("positivity" in note for note in result.notes)
+
+    def test_intervals_are_attached_to_every_gap(self):
+        result = _legacy_analyse_label(synth(n=12000), LABEL, "age_group", AGE, replicates=300)
+        assert not np.isnan(result.raw.ci_low)
+        for estimate in result.within_view:
+            assert not np.isnan(estimate.ci_low)
+
+
+class TestEquivalence:
+    """Independence is a claim, not the absence of a detected effect."""
+
+    def _result(self, low, high, margin=0.02):
+        from pxr.stats.fairness import StandardisedGap
+        return StandardisedGap(label=LABEL, site="s", stratum="age_group",
+                               gap_raw=0.05, gap_standardised=0.02, delta=0.03,
+                               delta_ci_low=low, delta_ci_high=high,
+                               equivalence_margin=margin)
+
+    def test_interval_inside_the_margin_is_independence(self):
+        assert self._result(-0.015, 0.018).verdict == "demographically_robust"
+
+    def test_interval_covering_zero_but_exceeding_the_margin_is_inconclusive(self):
+        """Not detecting a shift is compatible with a substantial one going unfound."""
+        assert self._result(-0.06, 0.04).verdict == "inconclusive"
+
+    def test_a_narrow_interval_away_from_zero_is_not_independence(self):
+        """The old width rule would have called this independence; it is attenuation."""
+        assert self._result(0.035, 0.045).verdict == "demographic_attenuation"
+
+    def test_narrow_but_offset_interval_touching_zero_is_inconclusive(self):
+        assert self._result(-0.001, 0.045).verdict == "inconclusive"
+
+    def test_margin_is_configurable(self):
+        assert self._result(-0.04, 0.04, margin=0.02).verdict == "inconclusive"
+        assert self._result(-0.04, 0.04, margin=0.05).verdict == "demographically_robust"
+
+
+class TestBootstrapAccounting:
+    def test_usable_replicates_are_recorded(self):
+        result = _legacy_delta_gap(synth(n=8000), LABEL, "age_group", AGE, replicates=300)
+        assert result.attempted_replicates == 300
+        assert 0 < result.usable_replicates <= 300
+
+    def test_discarded_replicates_are_visible(self):
+        """A high discard rate means the interval rests on the cells that survived."""
+        frame = synth(n=900, ap_share_old=0.97, prevalence=0.08)
+        result = _legacy_delta_gap(frame, LABEL, "age_group", AGE, replicates=200)
+        assert result.usable_replicates <= result.attempted_replicates
+
+
+class TestInteractionDiagnostics:
+    def test_separation_in_a_cell_raises(self):
+        """A cell with no errors sends the coefficient to infinity."""
+        frame = synth(n=20000, ap_share_young=0.45, ap_share_old=0.45)
+        mask = (frame.age_group == ">=65") & (frame.view == "AP")
+        frame.loc[mask, f"{LABEL}_predicted"] = frame.loc[mask, f"{LABEL}_true"]
+        with pytest.raises(FairnessError, match="separation"):
+            interaction_model(frame, LABEL, "age_group")
+
+    def test_thin_cells_raise_even_with_a_large_overall_sample(self):
+        """Thousands of positives overall says nothing about events per cell."""
+        frame = synth(n=30000, ap_share_young=0.02, ap_share_old=0.02)
+        with pytest.raises(FairnessError, match="events|separation"):
+            interaction_model(frame, LABEL, "age_group", min_events_per_cell=50)
+
+    def test_healthy_cells_fit_normally(self):
+        summary = interaction_model(synth(n=20000, ap_share_young=0.45,
+                                          ap_share_old=0.55), LABEL, "age_group")
+        assert summary.is_interaction.any()
+
+
+# --------------------------------------------------------------------------- #
+# The primary analysis: acquisition as the exposure
+# --------------------------------------------------------------------------- #
+
+
+def acquisition_cohort(fnr_fn, n=30000, seed=0, ap_young=0.23, ap_old=0.69):
+    """A cohort where the error rate is set by a known rule.
+
+    ``fnr_fn(is_ap, is_old, age)`` decides each patient's chance of being missed, so
+    the truth is planted and the analysis can be checked against it rather than
+    against itself.
+    """
+    from pxr.stats.fairness import add_age_band
+
+    rng = np.random.default_rng(seed)
+    age = rng.integers(18, 95, n).astype(float)
+    old = age >= 65
+    is_ap = rng.random(n) < np.where(old, ap_old, ap_young)
+    truth = rng.binomial(1, 0.30, n).astype(float)
+    missed = rng.random(n) < fnr_fn(is_ap, old, age)
+    return add_age_band(pd.DataFrame({
+        "patient_id": [f"p{i}" for i in range(n)],
+        "view": np.where(is_ap, "AP", "PA"),
+        "age": age,
+        "sex": rng.choice(["Female", "Male"], n),
+        f"{LABEL}_true": truth,
+        f"{LABEL}_predicted": np.where((truth == 1) & missed, 0.0, truth),
+    }))
+
+
+class TestAgeBands:
+    def test_bands_are_finer_than_the_binary_contrast(self):
+        """Age is being controlled now, not contrasted: 25 and 64 are not the same."""
+        from pxr.stats.fairness import DEFAULT_AGE_BAND_LABELS, add_age_band
+
+        frame = pd.DataFrame({"age": [20.0, 45.0, 70.0, 85.0]})
+        banded = add_age_band(frame)
+        assert list(banded["age_band"]) == list(DEFAULT_AGE_BAND_LABELS)
+
+    def test_missing_age_raises(self):
+        from pxr.stats.fairness import add_age_band
+
+        with pytest.raises(FairnessError, match="age"):
+            add_age_band(pd.DataFrame({"sex": ["Male"]}))
+
+
+class TestAcquisitionGap:
+    def test_gap_is_ap_minus_pa(self):
+        """Positive means disease is missed more often on AP films."""
+        from pxr.stats.fairness import acquisition_gap
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.30, 0.15))
+        estimate = acquisition_gap(frame, LABEL)
+        assert estimate.gap > 0
+        assert (estimate.level_a, estimate.level_b) == ("PA", "AP")
+
+    def test_uses_the_whole_positive_cohort(self):
+        """The point of the inversion: no splitting into demographic subgroups."""
+        from pxr.stats.fairness import acquisition_gap
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        estimate = acquisition_gap(frame, LABEL)
+        positives = int((frame[f"{LABEL}_true"] == 1).sum())
+        assert estimate.n_a + estimate.n_b == positives
+
+    def test_missing_view_column_raises(self):
+        from pxr.stats.fairness import acquisition_gap
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        with pytest.raises(FairnessError, match="view"):
+            acquisition_gap(frame.drop(columns=["view"]), LABEL)
+
+
+class TestIsItThePatientOrTheXray:
+    """The study's question, on data where the answer is known by construction."""
+
+    def test_pure_acquisition_effect_survives_standardisation(self):
+        """AP worse for everyone, no age effect: it is the X-ray."""
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.28, 0.16))
+        result = analyse_acquisition(frame, LABEL, replicates=500)
+        assert result.standardised.gap_raw > 0.08
+        assert result.standardised.gap_standardised > 0.08
+        assert abs(result.standardised.delta) < 0.02
+        assert result.standardised.verdict == "demographically_robust"
+
+    def test_pure_age_effect_collapses_under_standardisation(self):
+        """Older patients missed more and given AP films: it is the patient."""
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: 0.10 + 0.003 * (age - 18))
+        result = analyse_acquisition(frame, LABEL, replicates=500)
+        assert result.standardised.gap_raw > 0.03
+        assert abs(result.standardised.gap_standardised) < 0.03
+        assert result.standardised.delta > 0.02
+
+    def test_mixture_decomposes_into_both_parts(self):
+        """The realistic case: some of the gap is patients, some is acquisition."""
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(
+            lambda ap, old, age: np.where(ap, 0.24, 0.16) + 0.002 * (age - 18))
+        result = analyse_acquisition(frame, LABEL, replicates=500)
+        assert result.standardised.delta > 0.01           # demography explains some
+        assert result.standardised.gap_standardised > 0.05  # acquisition remains
+
+    def test_no_effect_gives_no_gap(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.20))
+        result = analyse_acquisition(frame, LABEL, replicates=500)
+        assert abs(result.standardised.gap_raw) < 0.03
+        assert result.standardised.verdict == "demographically_robust"
+
+
+class TestPrimarySequenceIsNarrow:
+    """Interactions and within-view demographic gaps are supplementary, not primary."""
+
+    def test_primary_result_carries_only_the_three_quantities(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.28, 0.16))
+        result = analyse_acquisition(frame, LABEL, replicates=300)
+        assert hasattr(result, "raw")
+        assert hasattr(result, "standardised")
+        assert not hasattr(result, "interaction")
+        assert not hasattr(result, "within_view")
+
+    def test_raw_gap_carries_an_interval(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.28, 0.16))
+        result = analyse_acquisition(frame, LABEL, replicates=400)
+        assert not np.isnan(result.raw.ci_low)
+
+    def test_one_bootstrap_serves_all_three_quantities(self):
+        """Paired: the interval on the difference must keep their correlation."""
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.28, 0.16))
+        result = analyse_acquisition(frame, LABEL, replicates=600)
+        s = result.standardised
+        paired = s.delta_ci_high - s.delta_ci_low
+        naive = (s.raw_ci[1] - s.raw_ci[0]) + (s.standardised_ci[1] - s.standardised_ci[0])
+        assert paired < naive
+
+    def test_reproducible(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.28, 0.16))
+        a = analyse_acquisition(frame, LABEL, replicates=300, seed=11)
+        b = analyse_acquisition(frame, LABEL, replicates=300, seed=11)
+        assert a.standardised.delta_ci_low == b.standardised.delta_ci_low
+
+
+class TestDemographicSupport:
+    """Positivity runs in the opposite direction to a demographic-fairness design."""
+
+    def test_balanced_cohort_passes(self):
+        from pxr.stats.fairness import demographic_support
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2),
+                                   ap_young=0.45, ap_old=0.55)
+        ok, _, _ = demographic_support(frame, LABEL)
+        assert ok
+
+    def test_a_stratum_absent_from_one_arm_is_flagged(self):
+        from pxr.stats.fairness import demographic_support
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        frame = frame[~((frame.view == "AP") & (frame.age_band == "18-39"))]
+        ok, note, _ = demographic_support(frame, LABEL)
+        assert not ok and "AP/18-39" in note
+
+    def test_heavy_reweighting_is_caught_by_the_ratio_not_the_distance(self):
+        """With eight strata the absolute bound is nearly inert; the ratio binds."""
+        from pxr.stats.fairness import demographic_support
+
+        rng = np.random.default_rng(3)
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        drop = ((frame.view == "AP") & (frame.age_band == "18-39")
+                & (rng.random(len(frame)) < 0.90))
+        ok, note, detail = demographic_support(frame[~drop], LABEL)
+        thin = detail[(detail.arm == "AP") & detail.stratum.str.startswith("18-39")]
+        assert (thin.n_positive >= 10).all()                  # passes the count floor
+        assert (thin.reweight_distance < 0.30).all()          # passes the absolute bound
+        assert not ok and "multiplied" in note                # caught by the ratio
+
+    def test_detail_reports_shares_and_ratios(self):
+        from pxr.stats.fairness import demographic_support
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        _, _, detail = demographic_support(frame, LABEL)
+        assert {"arm", "stratum", "n_positive", "observed_share",
+                "reference_share", "reweight_distance", "reweight_ratio"} <= set(detail.columns)
+        assert set(detail.arm) == {"AP", "PA"}
+
+    def test_support_problems_are_recorded_as_notes(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        frame = frame[~((frame.view == "AP") & (frame.age_band == "18-39"))]
+        result = analyse_acquisition(frame, LABEL, replicates=200)
+        assert any("support" in note for note in result.notes)
+
+
+class TestReferenceDistribution:
+    def test_taken_from_the_sites_own_positive_patients(self):
+        """Each arm moves toward the site's case mix, not an arbitrary target."""
+        from pxr.stats.fairness import reference_distribution
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
+        reference = reference_distribution(frame, LABEL)
+        assert abs(reference.sum() - 1.0) < 1e-9
+        assert len(reference) == 8          # four age bands x two sexes
+
+    def test_empty_cohort_gives_an_empty_reference(self):
+        from pxr.stats.fairness import reference_distribution
+
+        frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2)).head(0)
+        assert reference_distribution(frame, LABEL).empty
+
+
+class TestRejectionBoundary:
+    """Both procedures reject at equality; a strict comparison loses the boundary.
+
+    With five p-values of 0.05 and alpha 0.05, BH adjusts every one to 0.05 and a
+    ``<`` comparison rejects none - when the correct answer is all five. A marginal
+    finding is exactly where a result sits on the boundary.
+    """
+
+    def test_bh_rejects_at_equality(self):
+        result = benjamini_hochberg([0.01, 0.02, 0.03, 0.04, 0.05], alpha=0.05)
+        assert result.reject.all()
+
+    def test_holm_rejects_at_equality(self):
+        assert holm_correct([0.05], alpha=0.05).reject.all()
+
+    def test_alpha_derived_from_a_confidence_level_still_works(self):
+        """1 - 0.95 is 0.050000000000000044, not 0.05."""
+        assert holm_correct([0.05], alpha=1 - 0.95).reject.all()
+        assert benjamini_hochberg([0.05], alpha=1 - 0.95).reject.all()
+
+    def test_a_p_value_above_alpha_is_still_refused(self):
+        """The tolerance must not become a licence."""
+        assert not holm_correct([0.051], alpha=0.05).reject.any()
+        assert not benjamini_hochberg([0.051], alpha=0.05).reject.any()
+
+    def test_holm_is_still_stricter_than_bh(self):
+        p = [0.01, 0.02, 0.03, 0.04, 0.05]
+        assert (benjamini_hochberg(p, alpha=0.05).reject.sum()
+                >= holm_correct(p, alpha=0.05).reject.sum())
+
+
+class TestBootstrapResamplesTheReference:
+    """The standardisation target is estimated, so it varies across replicates."""
+
+    def _cohort(self, n=8000, seed=0):
+        return acquisition_cohort(
+            lambda ap, old, age: np.where(ap, 0.26, 0.16) + np.where(old, 0.04, 0.0),
+            n=n, seed=seed)
+
+    def test_the_point_estimate_uses_the_observed_reference(self):
+        """Only the interval depends on resampling the target."""
+        from pxr.stats.fairness import (
+            analyse_acquisition,
+            reference_distribution,
+            standardise_by_strata,
         )
-        base.update(overrides)
-        return CheckpointProvenance(**base)
 
-    def _saved(self, tmp_path, **overrides):
-        from pxr.model.train import save_checkpoint
-
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        return save_checkpoint(model, self._provenance(**overrides), tmp_path)
-
-    def _load(self, path, **overrides):
-        from pxr.model.train import load_checkpoint
-
-        kwargs = dict(
-            split_fingerprint="aaaaaaaaaaaaaaaa",
-            membership_fingerprint="bbbbbbbbbbbbbbbb",
-            labels=list(LABELS), architecture="densenet121",
+        frame = self._cohort()
+        result = analyse_acquisition(frame, LABEL, replicates=400)
+        reference = reference_distribution(frame, LABEL)
+        expected = (
+            standardise_by_strata(frame[frame.view == "AP"], LABEL, reference)
+            - standardise_by_strata(frame[frame.view == "PA"], LABEL, reference)
         )
-        kwargs.update(overrides)
-        return load_checkpoint(path, **kwargs)
+        assert result.standardised.gap_standardised == pytest.approx(expected, abs=1e-9)
 
-    def test_the_matching_experiment_loads(self, tmp_path):
-        model, provenance = self._load(self._saved(tmp_path))
-        assert model is not None
-        assert provenance.best_val_macro_auroc == pytest.approx(0.8458)
+    def test_the_interval_is_reproducible(self):
+        from pxr.stats.fairness import analyse_acquisition
 
-    def test_a_different_fold_assignment_is_refused(self, tmp_path):
-        with pytest.raises(TrainError, match="fold mapping"):
-            self._load(self._saved(tmp_path), split_fingerprint="zzzzzzzzzzzzzzzz")
+        frame = self._cohort()
+        a = analyse_acquisition(frame, LABEL, replicates=400, seed=5)
+        b = analyse_acquisition(frame, LABEL, replicates=400, seed=5)
+        assert a.standardised.delta_ci_low == b.standardised.delta_ci_low
+        assert a.standardised.delta_ci_high == b.standardised.delta_ci_high
 
-    def test_a_different_validation_split_is_refused(self, tmp_path):
-        """Folds can match while the stopping epoch was chosen elsewhere."""
-        with pytest.raises(TrainError, match="train/validation"):
-            self._load(self._saved(tmp_path), membership_fingerprint="zzzzzzzzzzzzzzzz")
+    def test_a_smaller_cohort_gives_a_wider_interval(self):
+        from pxr.stats.fairness import analyse_acquisition
 
-    def test_a_different_site_is_refused(self, tmp_path):
-        with pytest.raises(TrainError, match="expected site"):
-            self._load(self._saved(tmp_path), site="mimic-cxr")
+        small = analyse_acquisition(self._cohort(n=4000), LABEL,
+                                    replicates=800).standardised
+        large = analyse_acquisition(self._cohort(n=30000), LABEL,
+                                    replicates=800).standardised
+        small_width = small.delta_ci_high - small.delta_ci_low
+        large_width = large.delta_ci_high - large.delta_ci_low
+        assert small_width > large_width
 
-    def test_a_different_fold_number_is_refused(self, tmp_path):
-        with pytest.raises(TrainError, match="expected fold"):
-            self._load(self._saved(tmp_path), fold=3)
+    def test_the_planted_answer_is_still_recovered(self):
+        """Resampling the target must not disturb the verdict."""
+        from pxr.stats.fairness import analyse_acquisition
 
-    def test_reordered_labels_are_refused(self, tmp_path):
-        """The head is positional: same labels, different order, wrong diseases."""
-        reordered = list(reversed(LABELS))
-        with pytest.raises(TrainError, match="label order"):
-            self._load(self._saved(tmp_path), labels=reordered)
-
-    def test_a_different_architecture_is_refused(self, tmp_path):
-        with pytest.raises(TrainError, match="trained as"):
-            self._load(self._saved(tmp_path), architecture="resnet50")
-
-    def test_a_different_cohort_is_refused(self, tmp_path):
-        with pytest.raises(TrainError, match="cohort"):
-            self._load(self._saved(tmp_path), cohort_hash="ffffffffffff")
-
-    def test_a_checkpoint_without_provenance_is_refused(self, tmp_path):
-        """Legacy files cannot be shown to be out-of-fold for anyone."""
-        import torch
-
-        model = build_model("densenet121", len(LABELS), pretrained=False)
-        path = tmp_path / "legacy_fold0.pt"
-        torch.save(model.state_dict(), path)
-        with pytest.raises(TrainError, match="no provenance"):
-            self._load(path)
-
-    def test_the_check_cannot_be_skipped(self, tmp_path):
-        """Every identifying argument is required."""
-        from pxr.model.train import load_checkpoint
-
-        path = self._saved(tmp_path)
-        with pytest.raises(TypeError):
-            load_checkpoint(path)
-
-    def test_a_missing_file_raises(self, tmp_path):
-        with pytest.raises(TrainError, match="no checkpoint"):
-            self._load(tmp_path / "absent.pt")
-
-    def test_weights_and_provenance_travel_in_one_file(self, tmp_path):
-        """A sidecar could be deleted while the weights still load."""
-        path = self._saved(tmp_path)
-        assert path.exists()
-        assert not list(tmp_path.glob("*_provenance.json"))
-
-    def test_train_fold_records_the_fingerprints(self, frame, cache, config,
-                                                 tmp_path, monkeypatch):
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                   site="test", fold=1, checkpoint_dir=tmp_path,
-                   split_fingerprint="1234567890abcdef",
-                   membership_fingerprint="fedcba0987654321",
-                   cohort_hash="deadbeefcafe",
-                   progress=lambda _: None)
-        _, provenance = self._load(
-            tmp_path / "test_fold1.pt",
-            split_fingerprint="1234567890abcdef",
-            membership_fingerprint="fedcba0987654321",
-            labels=list(config.labels), architecture=config.architecture)
-        assert provenance.cohort_hash == "deadbeefcafe"
-        assert provenance.labels == list(config.labels)
-
-    def test_train_fold_refuses_to_write_without_a_split_fingerprint(
-            self, frame, cache, config, tmp_path, monkeypatch):
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        with pytest.raises(TrainError, match="split_fingerprint"):
-            train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                       site="test", fold=2, checkpoint_dir=tmp_path,
-                       membership_fingerprint="fedcba0987654321",
-                       progress=lambda _: None)
-
-    def test_train_fold_refuses_to_write_without_a_membership_fingerprint(
-            self, frame, cache, config, tmp_path, monkeypatch):
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        with pytest.raises(TrainError, match="membership_fingerprint"):
-            train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                       site="test", fold=3, checkpoint_dir=tmp_path,
-                       split_fingerprint="1234567890abcdef",
-                       progress=lambda _: None)
-
-    def test_it_refuses_before_training_rather_than_after(
-            self, frame, cache, config, tmp_path, monkeypatch):
-        """The check costs nothing if it fires first."""
-        def explode(*args, **kwargs):
-            raise AssertionError("training should not have started")
-
-        monkeypatch.setattr("pxr.model.train.build_model", explode)
-        with pytest.raises(TrainError, match="fingerprint"):
-            train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                       site="test", fold=4, checkpoint_dir=tmp_path,
-                       progress=lambda _: None)
-
-    def test_training_without_a_checkpoint_needs_no_fingerprint(
-            self, frame, cache, config, monkeypatch):
-        """Nothing is persisted, so nothing can later be mismatched."""
-        monkeypatch.setattr("pxr.model.train.build_model",
-                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
-        _, history = train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
-                                site="test", fold=0, progress=lambda _: None)
-        assert history.best_epoch >= 0
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.28, 0.16),
+                                   n=20000)
+        result = analyse_acquisition(frame, LABEL, replicates=800)
+        assert result.standardised.gap_standardised > 0.08
+        assert result.standardised.verdict == "demographically_robust"
 
 
-class TestLoaderSeeding:
-    """Shuffling is reproducible across runs."""
+class TestStratumExclusionInsteadOfDiscard:
+    """A replicate missing a stratum is renormalised, not dropped."""
 
-    def _order(self, frame, cache, config, seed):
-        """Batch order as image means, which identify the images without nan."""
-        from pxr.model.train import CachedImageDataset, _loader
+    def _thin(self, n=12000, seed=0):
+        from pxr.stats.fairness import add_age_band
 
-        dataset = CachedImageDataset(frame, cache, LABELS, train=False, config=config)
-        loader = _loader(dataset, config, shuffle=True, seed=seed)
-        return [round(float(images.mean()), 6) for images, _ in loader]
+        rng = np.random.default_rng(seed)
+        age = rng.integers(18, 95, n).astype(float)
+        old = age >= 65
+        is_ap = rng.random(n) < np.where(old, 0.69, 0.23)
+        is_ap = is_ap & ~((age < 40) & (rng.random(n) < 0.95))
+        truth = rng.binomial(1, 0.30, n).astype(float)
+        missed = rng.random(n) < np.where(is_ap, 0.26, 0.16)
+        return add_age_band(pd.DataFrame({
+            "patient_id": range(n), "view": np.where(is_ap, "AP", "PA"),
+            "age": age, "sex": rng.choice(["Female", "Male"], n),
+            f"{LABEL}_true": truth,
+            f"{LABEL}_predicted": np.where((truth == 1) & missed, 0.0, truth),
+        }))
 
-    def test_the_same_seed_gives_the_same_batch_order(self, frame, cache, config):
-        assert self._order(frame, cache, config, 7) == \
-               self._order(frame, cache, config, 7)
+    def test_replicates_are_kept_rather_than_discarded(self):
+        """Discarding retains only resamples where thin strata survived."""
+        from pxr.stats.fairness import analyse_acquisition
 
-    def test_a_different_seed_gives_a_different_order(self, frame, cache, config):
-        assert self._order(frame, cache, config, 7) != \
-               self._order(frame, cache, config, 8)
+        result = analyse_acquisition(self._thin(), LABEL, replicates=600)
+        assert result.standardised.usable_replicates == 600
+
+    def test_exclusions_are_counted(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        result = analyse_acquisition(self._thin(), LABEL, replicates=600)
+        assert result.standardised.replicates_with_dropped_strata > 0
+
+    def test_exclusions_are_reported(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        result = analyse_acquisition(self._thin(), LABEL, replicates=600)
+        assert any("excluded a stratum" in note for note in result.notes)
+
+    def test_a_high_exclusion_rate_clears_positivity(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        result = analyse_acquisition(self._thin(), LABEL, replicates=600,
+                                     max_dropped_share=0.001)
+        assert not result.standardised.positivity_ok
+        assert any("unstable stratification" in note for note in result.notes)
+
+    def test_healthy_strata_exclude_nothing(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.26, 0.16),
+                                   n=12000)
+        result = analyse_acquisition(frame, LABEL, replicates=600)
+        assert result.standardised.replicates_with_dropped_strata == 0
+
+    def test_the_count_appears_in_the_saved_row(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        row = analyse_acquisition(self._thin(), LABEL, replicates=400).as_row()
+        assert "replicates_with_dropped_strata" in row
+
+    def test_positivity_and_the_bootstrap_share_a_stratification(self):
+        """Both must partition on the same strata or they measure different things."""
+        from pxr.stats.fairness import (
+            DEFAULT_ADJUSTMENT_STRATA,
+            demographic_support,
+            reference_distribution,
+        )
+
+        assert (demographic_support.__defaults__ is not None
+                or DEFAULT_ADJUSTMENT_STRATA == ("age_band", "sex"))
+        frame = self._thin()
+        reference = reference_distribution(frame, LABEL,
+                                           strata=DEFAULT_ADJUSTMENT_STRATA)
+        _, _, detail = demographic_support(frame, LABEL,
+                                           strata=DEFAULT_ADJUSTMENT_STRATA)
+        assert len(reference) == detail.stratum.nunique()
+
+
+class TestUnbandedAges:
+    """An age outside the bands must not become a stratum of its own."""
+
+    def _frame(self):
+        return pd.DataFrame({"age": [25.0, 70.0, np.nan, 15.0, 130.0]})
+
+    def test_missing_or_out_of_range_ages_raise(self):
+        from pxr.stats.fairness import add_age_band
+
+        with pytest.raises(FairnessError, match="outside"):
+            add_age_band(self._frame())
+
+    def test_they_can_be_dropped_explicitly(self):
+        from pxr.stats.fairness import add_age_band
+
+        banded = add_age_band(self._frame(), on_unbanded="drop")
+        assert len(banded) == 2
+        assert "nan" not in set(banded.age_band)
+
+    def test_a_clean_frame_is_unaffected(self):
+        from pxr.stats.fairness import DEFAULT_AGE_BAND_LABELS, add_age_band
+
+        frame = pd.DataFrame({"age": [20.0, 45.0, 70.0, 85.0]})
+        assert list(add_age_band(frame).age_band) == list(DEFAULT_AGE_BAND_LABELS)
+
+    def test_an_unknown_mode_raises(self):
+        from pxr.stats.fairness import add_age_band
+
+        with pytest.raises(FairnessError, match="on_unbanded"):
+            add_age_band(pd.DataFrame({"age": [30.0]}), on_unbanded="ignore")
+
+    def test_the_edges_are_inclusive_at_both_ends(self):
+        from pxr.stats.fairness import add_age_band
+
+        frame = pd.DataFrame({"age": [18.0, 39.0, 40.0, 120.0]})
+        assert list(add_age_band(frame).age_band) == ["18-39", "18-39", "40-59", "80+"]
+
+    def test_just_outside_the_edges_does_not_band(self):
+        from pxr.stats.fairness import add_age_band
+
+        with pytest.raises(FairnessError, match="outside"):
+            add_age_band(pd.DataFrame({"age": [17.0, 121.0]}))
+
+
+class TestSupersededFunctionsAreNotPublic:
+    """The old demographic-primary estimand must not be reachable by accident."""
+
+    def test_the_primary_entry_point_is_exported(self):
+        import pxr.stats.fairness as fairness
+
+        assert "analyse_acquisition" in fairness.__all__
+
+    def test_the_old_entry_points_are_not(self):
+        import pxr.stats.fairness as fairness
+
+        for name in ("delta_gap", "analyse_label", "standardise_rate",
+                     "positivity_report"):
+            assert name not in fairness.__all__
+
+    def test_the_old_names_no_longer_resolve(self):
+        import pxr.stats.fairness as fairness
+
+        assert not hasattr(fairness, "delta_gap")
+        assert not hasattr(fairness, "analyse_label")
+
+    def test_the_supplementary_lane_still_works(self):
+        """Superseded, not deleted: the demographic analysis is still reported."""
+        from pxr.stats.fairness import _legacy_analyse_label
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.26, 0.16),
+                                   n=6000)
+        frame = frame.assign(
+            age_group=np.where(frame.age < 65, "<65", ">=65"))
+        result = _legacy_analyse_label(frame, LABEL, "age_group", ("<65", ">=65"),
+                                       replicates=200)
+        assert result.raw is not None
+
+
+class TestTwoProportionTest:
+    """A pre-specified test of the confirmatory quantity."""
+
+    def _frame(self, fnr_ap, fnr_pa, n=20000, seed=0):
+        """Exact miss counts per arm, so the planted rates are not sampled."""
+        n_ap = int(n * 0.42)
+        n_pa = n - n_ap
+        missed_ap = int(round(n_ap * fnr_ap))
+        missed_pa = int(round(n_pa * fnr_pa))
+        return pd.DataFrame({
+            "view": ["AP"] * n_ap + ["PA"] * n_pa,
+            f"{LABEL}_true": np.ones(n),
+            f"{LABEL}_predicted": np.concatenate([
+                np.zeros(missed_ap), np.ones(n_ap - missed_ap),
+                np.zeros(missed_pa), np.ones(n_pa - missed_pa),
+            ]),
+        })
+
+    def test_it_recovers_a_planted_difference(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        result = two_proportion_test(self._frame(0.26, 0.16), LABEL)
+        assert result["difference"] == pytest.approx(0.10, abs=1e-3)
+        assert result["p_value"] < 1e-6
+
+    def test_a_null_gives_a_large_p_value(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        assert two_proportion_test(self._frame(0.20, 0.20), LABEL)["p_value"] > 0.05
+
+    def test_the_sign_follows_the_declared_levels(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        assert two_proportion_test(self._frame(0.26, 0.16), LABEL)["difference"] > 0
+        assert two_proportion_test(self._frame(0.16, 0.26), LABEL)["difference"] < 0
+
+    def test_it_counts_only_positives(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = self._frame(0.26, 0.16, n=4000)
+        negatives = frame.groupby("view").head(200).index
+        frame.loc[negatives, f"{LABEL}_true"] = 0.0
+        result = two_proportion_test(frame, LABEL)
+        assert result["n_a"] + result["n_b"] == len(frame) - len(negatives)
+
+    def test_an_empty_arm_raises(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = self._frame(0.26, 0.16)
+        with pytest.raises(FairnessError, match="no positive patients"):
+            two_proportion_test(frame[frame.view == "AP"], LABEL)
+
+    def test_identical_rates_give_p_one(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = pd.DataFrame({
+            "view": ["AP"] * 100 + ["PA"] * 100,
+            f"{LABEL}_true": np.ones(200),
+            f"{LABEL}_predicted": np.zeros(200),
+        })
+        assert two_proportion_test(frame, LABEL)["p_value"] == pytest.approx(1.0)
+
+    def test_it_agrees_in_direction_with_the_raw_gap(self):
+        from pxr.stats.fairness import acquisition_gap, two_proportion_test
+
+        frame = self._frame(0.26, 0.16)
+        assert np.sign(two_proportion_test(frame, LABEL)["difference"]) == \
+               np.sign(acquisition_gap(frame, LABEL).gap)

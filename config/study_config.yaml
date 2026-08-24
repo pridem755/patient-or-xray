@@ -218,6 +218,7 @@ model:
 analysis:
   inferential_sites: [mimic-cxr, chexpert]
   descriptive_sites: [nih]
+  adjust_for: [age_band, sex]
 
   design:
     primary: within_site_replication
@@ -255,6 +256,10 @@ analysis:
   multiple_comparisons:
     primary_family: holm
     exploratory_family: benjamini_hochberg
+    primary_family_scope: within_site
+  analysis_population:
+    raw_gap: all_eligible
+    standardised_gap: complete_demographics
   power:
     min_positives_warning: 25            
     target_power: 0.80

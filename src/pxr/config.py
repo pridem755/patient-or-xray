@@ -17,6 +17,7 @@ __all__ = [
     "compute_config_hash",
     "compute_scoped_hash",
     "HASH_SCOPES",
+    "EXPECTED_VIEW_LEVELS",
     "freeze_config",
 ]
 
@@ -30,6 +31,10 @@ class ConfigError(ValueError):
 def _canonical_json(data: Any) -> str:
     """Deterministic serialisation: sorted keys, no incidental whitespace."""
     return json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+
+
+EXPECTED_VIEW_LEVELS: list[str] = ["PA", "AP"]
+
 
 HASH_SCOPES: dict[str, tuple[str, ...]] = {
     "cohort": ("sites", "labels", "cohort", "demographics"),
@@ -100,13 +105,47 @@ class Config:
     # -- section accessors ------------------------------------------------- #
 
     @property
+    def exposure(self) -> str:
+        """Column holding the acquisition exposure."""
+        return self.analysis["exposure"]
+
+    @property
+    def exposure_levels(self) -> tuple[str, str]:
+        """Reference and exposed levels, in that order."""
+        return tuple(self.analysis["exposure_levels"])
+
+    @property
+    def adjustment_strata(self) -> tuple[str, ...]:
+        """Strata the acquisition arms are standardised over."""
+        return tuple(self.analysis["adjust_for"])
+
+    @property
+    def age_bands(self) -> tuple[int, ...]:
+        """Band edges for the adjustment strata."""
+        return tuple(self.analysis["positivity"]["age_bands"])
+
+    @property
+    def age_band_labels(self) -> tuple[str, ...]:
+        """Band labels derived from :attr:`age_bands`."""
+        edges = self.age_bands
+        labels = [f"{lo}-{hi - 1}" for lo, hi in zip(edges[:-2], edges[1:-1], strict=True)]
+        return tuple([*labels, f"{edges[-2]}+"])
+
+    @property
     def cohort_hash(self) -> str:
         """Stamp for cohort tables - unchanged by model or analysis settings."""
         return compute_scoped_hash(self.data, "cohort")
 
     @property
     def split_hash(self) -> str:
-        """Stamp for fold assignments - unchanged by model settings."""
+        """Stamp for fold assignments - unchanged by model settings.
+
+        This fixes the split *settings*, not the resulting patient-to-fold
+        assignment. Two runs can share a split_hash and still partition the
+        patients differently. Use
+        :func:`pxr.data.splits.split_fingerprint` for the realised assignment;
+        that is the value checkpoints record and artifacts are checked against.
+        """
         return compute_scoped_hash(self.data, "split")
 
     @property
@@ -240,7 +279,11 @@ class Config:
 
     @property
     def primary_age_threshold(self) -> int:
-        """Fixed clinical cut-point for the inferential age contrast."""
+        """Cut-point for the supplementary binary age contrast.
+
+        Not the primary stratification. AP-PA standardisation uses the bands in
+        :attr:`age_bands`; this split serves the supplementary demographic lane.
+        """
         return int(self.demographics.get("primary_age_threshold", 65))
 
     @property
@@ -361,6 +404,9 @@ def _validate(data: dict) -> None:
         raise ConfigError(
             f"age_bins.edges starts at {edges[0]} but cohort.age_min is {age_min}"
         )
+    # Bins are half-open [lo, hi), so the final edge must exceed age_max or a
+    # patient at exactly age_max would pass the age filter and then fall outside
+    # every bin - silently vanishing from age-stratified analyses.
     if age_max is not None and edges[-1] <= age_max:
         raise ConfigError(
             f"age_bins.edges ends at {edges[-1]}, which does not cover cohort.age_max "
@@ -428,6 +474,45 @@ def _validate(data: dict) -> None:
 
     if data["model"]["early_stopping"]["monitor"].startswith("val_") is False:
         raise ConfigError("early stopping must monitor a validation metric")
+
+    analysis = data.get("analysis", {})
+    strata = tuple(analysis.get("adjust_for", []))
+    for section, key in (("positivity", "strata"), ("standardization", "strata")):
+        other = tuple(analysis.get(section, {}).get(key, strata))
+        if other != strata:
+            raise ConfigError(
+                f"analysis.{section}.{key} is {list(other)} but analysis.adjust_for "
+                f"is {list(strata)}; the gate, the positivity check and the "
+                "standardisation must name the same strata"
+            )
+
+    exposure = analysis.get("exposure")
+    levels = list(analysis.get("exposure_levels", []))
+    if exposure and exposure in strata:
+        raise ConfigError(
+            f"analysis.exposure {exposure!r} also appears in adjust_for; the "
+            "exposure cannot be one of its own adjustment variables"
+        )
+    if exposure and len(levels) != 2:
+        raise ConfigError(
+            f"analysis.exposure_levels must name exactly two levels, got {levels}"
+        )
+    if exposure == "view" and levels and levels != EXPECTED_VIEW_LEVELS:
+        raise ConfigError(
+            f"analysis.exposure_levels is {levels}, but the endpoint is defined as "
+            f"FNR_AP - FNR_PA, so the reference must come first: "
+            f"{EXPECTED_VIEW_LEVELS}. Reversing them would silently flip the sign "
+            "of every reported gap."
+        )
+
+    margin = analysis.get("outcomes", {}).get("independence_margin")
+    meaningful = analysis.get("power", {}).get("meaningful_effect")
+    if margin is not None and meaningful is not None and margin >= meaningful:
+        raise ConfigError(
+            f"outcomes.independence_margin ({margin}) must be smaller than "
+            f"power.meaningful_effect ({meaningful}); a shift the study calls "
+            "negligible cannot exceed the disparity it calls consequential"
+        )
 
 
 def load_config(path: str | Path = "config/study_config.yaml") -> Config:

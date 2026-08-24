@@ -838,3 +838,123 @@ class TestSupersededFunctionsAreNotPublic:
         result = _legacy_analyse_label(frame, LABEL, "age_group", ("<65", ">=65"),
                                        replicates=200)
         assert result.raw is not None
+
+
+class TestTwoProportionTest:
+    """A pre-specified test of the confirmatory quantity."""
+
+    def _frame(self, fnr_ap, fnr_pa, n=20000, seed=0):
+        """Exact miss counts per arm, so the planted rates are not sampled."""
+        n_ap = int(n * 0.42)
+        n_pa = n - n_ap
+        missed_ap = int(round(n_ap * fnr_ap))
+        missed_pa = int(round(n_pa * fnr_pa))
+        return pd.DataFrame({
+            "view": ["AP"] * n_ap + ["PA"] * n_pa,
+            f"{LABEL}_true": np.ones(n),
+            f"{LABEL}_predicted": np.concatenate([
+                np.zeros(missed_ap), np.ones(n_ap - missed_ap),
+                np.zeros(missed_pa), np.ones(n_pa - missed_pa),
+            ]),
+        })
+
+    def test_it_recovers_a_planted_difference(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        result = two_proportion_test(self._frame(0.26, 0.16), LABEL)
+        assert result["difference"] == pytest.approx(0.10, abs=1e-3)
+        assert result["p_value"] < 1e-6
+
+    def test_a_null_gives_a_large_p_value(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        assert two_proportion_test(self._frame(0.20, 0.20), LABEL)["p_value"] > 0.05
+
+    def test_the_sign_follows_the_declared_levels(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        assert two_proportion_test(self._frame(0.26, 0.16), LABEL)["difference"] > 0
+        assert two_proportion_test(self._frame(0.16, 0.26), LABEL)["difference"] < 0
+
+    def test_it_counts_only_positives(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = self._frame(0.26, 0.16, n=4000)
+        negatives = frame.groupby("view").head(200).index
+        frame.loc[negatives, f"{LABEL}_true"] = 0.0
+        result = two_proportion_test(frame, LABEL)
+        assert result["n_a"] + result["n_b"] == len(frame) - len(negatives)
+
+    def test_an_empty_arm_raises(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = self._frame(0.26, 0.16)
+        with pytest.raises(FairnessError, match="no positive patients"):
+            two_proportion_test(frame[frame.view == "AP"], LABEL)
+
+    def test_identical_rates_give_p_one(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = pd.DataFrame({
+            "view": ["AP"] * 100 + ["PA"] * 100,
+            f"{LABEL}_true": np.ones(200),
+            f"{LABEL}_predicted": np.zeros(200),
+        })
+        assert two_proportion_test(frame, LABEL)["p_value"] == pytest.approx(1.0)
+
+    def test_it_agrees_in_direction_with_the_raw_gap(self):
+        from pxr.stats.fairness import acquisition_gap, two_proportion_test
+
+        frame = self._frame(0.26, 0.16)
+        assert np.sign(two_proportion_test(frame, LABEL)["difference"]) == \
+               np.sign(acquisition_gap(frame, LABEL).gap)
+
+
+class TestTwoProportionInterval:
+    """The raw gap carries its own interval, from the same population."""
+
+    def _frame(self, fnr_ap, fnr_pa, n=20000):
+        n_ap = int(n * 0.42)
+        n_pa = n - n_ap
+        missed_ap, missed_pa = int(n_ap * fnr_ap), int(n_pa * fnr_pa)
+        return pd.DataFrame({
+            "view": ["AP"] * n_ap + ["PA"] * n_pa,
+            f"{LABEL}_true": np.ones(n),
+            f"{LABEL}_predicted": np.concatenate([
+                np.zeros(missed_ap), np.ones(n_ap - missed_ap),
+                np.zeros(missed_pa), np.ones(n_pa - missed_pa),
+            ]),
+        })
+
+    def test_the_interval_contains_the_difference(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        result = two_proportion_test(self._frame(0.26, 0.16), LABEL)
+        assert result["ci_low"] < result["difference"] < result["ci_high"]
+
+    def test_a_real_difference_excludes_zero(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        result = two_proportion_test(self._frame(0.26, 0.16), LABEL)
+        assert result["ci_low"] > 0
+
+    def test_a_null_covers_zero(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        result = two_proportion_test(self._frame(0.20, 0.20), LABEL)
+        assert result["ci_low"] <= 0 <= result["ci_high"]
+
+    def test_a_wider_level_gives_a_wider_interval(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        frame = self._frame(0.26, 0.16)
+        narrow = two_proportion_test(frame, LABEL, ci=0.90)
+        wide = two_proportion_test(frame, LABEL, ci=0.99)
+        assert (wide["ci_high"] - wide["ci_low"]) > (narrow["ci_high"] - narrow["ci_low"])
+
+    def test_a_smaller_sample_gives_a_wider_interval(self):
+        from pxr.stats.fairness import two_proportion_test
+
+        small = two_proportion_test(self._frame(0.26, 0.16, n=2000), LABEL)
+        large = two_proportion_test(self._frame(0.26, 0.16, n=40000), LABEL)
+        assert (small["ci_high"] - small["ci_low"]) > (large["ci_high"] - large["ci_low"])

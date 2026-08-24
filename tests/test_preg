@@ -102,3 +102,58 @@ class TestGuards:
     def test_malformed_tier_table_rejected(self, cfg, coupling, cohorts):
         with pytest.raises(PreregError, match="must contain"):
             render_analysis_plan(cfg, pd.DataFrame([{"name": "x"}]), coupling, cohorts)
+
+
+class TestPlanRecordsEveryDecision:
+    """The frozen plan must state what the code does."""
+
+    def _plan(self, cfg, tiers, coupling, cohorts):
+        return render_analysis_plan(cfg, tiers, coupling, cohorts)
+
+    def test_it_names_the_confirmatory_test(self, cfg, tiers, coupling, cohorts):
+        assert "two-proportion" in self._plan(cfg, tiers, coupling, cohorts)
+
+    def test_it_refuses_the_inverted_interval(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        assert "not inverted into a p-value" in plan
+
+    def test_it_records_the_multiplicity_scope(self, cfg, tiers, coupling, cohorts):
+        assert "within site" in self._plan(cfg, tiers, coupling, cohorts)
+
+    def test_it_states_the_analysis_population(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        assert "complete-demographic" in plan
+        assert "different denominators" in plan
+
+    def test_it_distinguishes_the_fingerprint_from_the_hash(self, cfg, tiers,
+                                                            coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        assert "split_fingerprint" in plan
+        assert "still" in plan and "partition the patients differently" in plan
+
+    def test_it_states_the_hierarchical_reading(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        assert "hierarchical" in plan
+        assert "no disparity was detected" in plan
+
+    def test_it_carries_all_four_hashes(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        for value in (cfg.cohort_hash, cfg.split_hash, cfg.model_hash,
+                      cfg.analysis_hash):
+            assert value in plan
+
+    def test_it_states_the_positivity_bounds(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        positivity = cfg.analysis["positivity"]
+        for key in ("min_positives_per_cell", "max_reweight_ratio",
+                    "max_reweight_distance", "max_dropped_share"):
+            assert str(positivity[key]) in plan
+
+    def test_it_records_the_design_inversion(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        assert "before any result" in plan
+
+    def test_it_states_the_causal_ceiling(self, cfg, tiers, coupling, cohorts):
+        plan = self._plan(cfg, tiers, coupling, cohorts)
+        assert "does not establish" in plan
+        assert "confounding by indication" in plan.lower()

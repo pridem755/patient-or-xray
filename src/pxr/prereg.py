@@ -194,6 +194,13 @@ geometry is the exposure.
 
 ### 2.3 Splits
 
+Artifacts are tied to the *realised* patient-to-fold assignment, not to the split
+settings. `split_hash` fixes the configuration; two runs can share it and still
+partition the patients differently. Every checkpoint records the
+`split_fingerprint` of the assignment it trained under and the membership
+fingerprint of its own train/validation split, and is refused if either differs from
+the assignment in hand.
+
 {cfg.n_folds}-fold cross-validation, stratified on {', '.join(cfg.stratify_by)},
 seed {cfg.splits['seed']}. Validation is drawn from the development folds at
 {cfg.val_fraction:.0%}, stratified on {', '.join(cfg.val_stratify_by)}. Every patient
@@ -210,6 +217,13 @@ For each label and site, among disease-positive patients:
     Gap_raw = FNR_AP − FNR_PA
 
 A positive value means disease is missed more often on AP films.
+
+### 3.1a Analysis population
+
+The raw gap needs no demographics, so it uses every eligible disease-positive AP/PA
+patient. Standardisation needs age and sex, so it uses the complete-demographic
+subset. The two stages therefore have different denominators, and the number
+excluded from standardisation is reported per site.
 
 ### 3.2 Stage two — is it the patients?
 
@@ -347,9 +361,24 @@ probabilities stay overconfident. Affected labels are named in the results.
 their correlation reaches the interval on ΔGap; estimating them independently would
 overstate its width.
 
+**Confirmatory test.** A two-proportion test of the raw AP–PA false-negative
+difference among disease-positive patients, using pooled variance. The bootstrap
+interval is not inverted into a p-value: the two rest on different assumptions, and
+the test is pre-specified on the quantity the family corrects.
+
 **Multiplicity.** {cfg.analysis['multiple_comparisons']['primary_family']} across the
-primary family; {cfg.analysis['multiple_comparisons']['exploratory_family']} across
-the exploratory family, reported separately and as exploratory.
+primary family, applied
+{cfg.analysis['multiple_comparisons']['primary_family_scope'].replace('_', ' ')} —
+each institution is its own confirmatory family, because the design asks whether the
+disparity appears at both rather than at either.
+{cfg.analysis['multiple_comparisons']['exploratory_family']} across the exploratory
+family, reported separately and as exploratory.
+
+**Interpretation is hierarchical.** A disparity is declared only where the adjusted
+p-value clears α, the interval excludes zero, and the gap reaches
+{power_cfg['meaningful_effect']:.0%}. ΔGap is read only where that holds: a near-zero
+raw gap with a near-zero ΔGap means no disparity was detected, not that one was found
+and proved robust.
 
 ---
 

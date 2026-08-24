@@ -368,3 +368,164 @@ class TestLadderRespectsInferentialSites:
                 self._cohorts(), ["Cardiomegaly"], self.LADDER,
                 inferential_sites=["padchest"], replicates=200, seed=0,
             )
+
+
+class TestStrataMatchTheAnalysis:
+    """The gate must report imbalance over the strata standardisation reweights."""
+
+    def test_the_age_bands_match_fairness(self):
+        from pxr.stats.fairness import DEFAULT_AGE_BANDS as fairness_bands
+        from pxr.stats.power import DEFAULT_AGE_BANDS as power_bands
+
+        assert power_bands == fairness_bands
+
+    def test_the_band_labels_match_fairness(self):
+        from pxr.stats.fairness import DEFAULT_AGE_BAND_LABELS as fairness_labels
+        from pxr.stats.power import DEFAULT_AGE_BAND_LABELS as power_labels
+
+        assert power_labels == fairness_labels
+
+    def test_the_config_names_the_same_strata_throughout(self):
+        from pxr.config import load_config
+        from pxr.stats.fairness import DEFAULT_ADJUSTMENT_STRATA
+
+        cfg = load_config("config/study_config.yaml")
+        assert tuple(cfg.analysis["adjust_for"]) == DEFAULT_ADJUSTMENT_STRATA
+        assert (tuple(cfg.analysis["positivity"]["strata"])
+                == DEFAULT_ADJUSTMENT_STRATA)
+
+    def test_add_age_band_agrees_with_fairness(self):
+        from pxr.stats.fairness import add_age_band as fairness_band
+        from pxr.stats.power import add_age_band as power_band
+
+        frame = pd.DataFrame({"age": [20.0, 45.0, 70.0, 85.0]})
+        assert list(power_band(frame).age_band) == list(fairness_band(frame).age_band)
+
+    def test_imbalance_is_reported_over_the_bands(self):
+        frame = make_cohort(n=6000)
+        counts = cell_positive_counts(frame, ["Cardiomegaly"],
+                                      adjust_for=["age_band", "sex"])
+        columns = [c for c in counts.columns if "age_band=" in c]
+        assert len(columns) == 8      # four bands x two arms
+
+    def test_an_out_of_range_age_leaves_the_band_missing(self):
+        from pxr.stats.power import add_age_band
+
+        banded = add_age_band(pd.DataFrame({"age": [15.0, 45.0, 130.0]}))
+        assert banded.age_band.isna().sum() == 2
+
+    def test_missing_age_column_raises(self):
+        from pxr.stats.power import add_age_band
+
+        with pytest.raises(PowerError, match="age"):
+            add_age_band(pd.DataFrame({"sex": ["Male"]}))
+
+
+class TestSupplementaryContrastsAreMarked:
+    """Demographic contrasts no longer define inferential cells."""
+
+    def test_the_constant_is_renamed(self):
+        import pxr.stats.power as power
+
+        assert "SUPPLEMENTARY_CONTRASTS" in power.__all__
+        assert "DEFAULT_CONTRASTS" not in power.__all__
+
+    def test_the_exposure_is_the_default(self):
+        from pxr.stats.power import DEFAULT_EXPOSURE, DEFAULT_EXPOSURE_LEVELS
+
+        assert DEFAULT_EXPOSURE == "view"
+        assert DEFAULT_EXPOSURE_LEVELS == ("PA", "AP")
+
+    def test_cells_are_one_per_label(self):
+        counts = cell_positive_counts(make_cohort(n=4000),
+                                      ["Cardiomegaly", "Pneumonia"])
+        assert len(counts) == 2
+        assert set(counts.stratum) == {"view"}
+
+
+class TestPoweredTestMatchesReportedTest:
+    """The gate must power the test Notebook 09 runs."""
+
+    def test_simulated_power_agrees_with_two_proportion_test(self):
+        from pxr.stats.fairness import two_proportion_test
+        from pxr.stats.power import simulate_power
+
+        rng = np.random.default_rng(0)
+        n_a = n_b = 2000
+        p_a, p_b = 0.30, 0.36
+        hits = 0
+        trials = 300
+        for _ in range(trials):
+            x_a, x_b = rng.binomial(n_a, p_a), rng.binomial(n_b, p_b)
+            frame = pd.DataFrame({
+                "view": ["PA"] * n_a + ["AP"] * n_b,
+                "Cardiomegaly_true": np.ones(n_a + n_b),
+                "Cardiomegaly_predicted": np.concatenate([
+                    np.zeros(x_a), np.ones(n_a - x_a),
+                    np.zeros(x_b), np.ones(n_b - x_b),
+                ]),
+            })
+            hits += two_proportion_test(frame, "Cardiomegaly")["p_value"] < 0.05
+        simulated = simulate_power(n_a, n_b, p_a, p_b, replicates=20000,
+                                   rng=np.random.default_rng(1))
+        assert abs(hits / trials - simulated) < 0.05
+
+
+class TestTwoSidedDetectableEffect:
+    """Both directions are searched and the harder one returned."""
+
+    def test_it_is_symmetric_about_a_half(self):
+        """A one-sided search would give very different answers here."""
+        rng = np.random.default_rng(0)
+        low = minimum_detectable_effect(3000, 3000, baseline=0.15,
+                                        replicates=8000, rng=rng)
+        high = minimum_detectable_effect(3000, 3000, baseline=0.85,
+                                         replicates=8000, rng=rng)
+        assert abs(low - high) < 0.01
+
+    def test_a_larger_sample_detects_a_smaller_effect(self):
+        rng = np.random.default_rng(0)
+        small = minimum_detectable_effect(300, 300, baseline=0.30,
+                                          replicates=8000, rng=rng)
+        large = minimum_detectable_effect(6000, 6000, baseline=0.30,
+                                          replicates=8000, rng=rng)
+        assert large < small
+
+    def test_the_search_is_stable_across_seeds(self):
+        """A label near the cutoff must not be classified by simulation noise."""
+        values = [
+            minimum_detectable_effect(3000, 3000, baseline=0.30, replicates=20000,
+                                      rng=np.random.default_rng(seed))
+            for seed in range(4)
+        ]
+        assert max(values) - min(values) < 0.002
+
+
+class TestSupplementaryAgeGroup:
+    """A missing age must not fall silently into the older group."""
+
+    def test_a_missing_age_raises(self):
+        from pxr.stats.power import add_age_group
+
+        with pytest.raises(PowerError, match="no age"):
+            add_age_group(pd.DataFrame({"age": [40.0, np.nan]}))
+
+    def test_it_can_be_dropped_explicitly(self):
+        from pxr.stats.power import add_age_group
+
+        kept = add_age_group(pd.DataFrame({"age": [40.0, np.nan, 70.0]}),
+                             on_missing="drop")
+        assert len(kept) == 2
+        assert set(kept.age_group) == {"<65", ">=65"}
+
+    def test_an_unknown_mode_raises(self):
+        from pxr.stats.power import add_age_group
+
+        with pytest.raises(PowerError, match="on_missing"):
+            add_age_group(pd.DataFrame({"age": [40.0]}), on_missing="ignore")
+
+    def test_the_threshold_is_applied(self):
+        from pxr.stats.power import add_age_group
+
+        banded = add_age_group(pd.DataFrame({"age": [64.0, 65.0]}), 65)
+        assert list(banded.age_group) == ["<65", ">=65"]
