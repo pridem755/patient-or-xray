@@ -21,6 +21,9 @@ __all__ = [
     "macro_auroc",
     "train_fold",
     "predict",
+    "CheckpointProvenance",
+    "save_checkpoint",
+    "load_checkpoint",
 ]
 
 
@@ -52,8 +55,8 @@ class TrainConfig:
     rotation_degrees: float = 5.0
     translate_fraction: float = 0.05
     scale_range: tuple[float, float] = (0.95, 1.05)
-    horizontal_flip: bool = False       
-    num_workers: int = 8
+    horizontal_flip: bool = False        # see module docstring: laterality
+    num_workers: int = 2
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -76,6 +79,146 @@ class EpochRecord:
     val_macro_auroc: float
     lr: float
     seconds: float
+
+
+@dataclass
+class CheckpointProvenance:
+    """Partition a checkpoint was trained under.
+
+    Both fingerprints are needed: the split fixes the outer folds, the membership
+    fixes which development patients were held out for validation.
+    """
+
+    site: str
+    fold: int
+    split_fingerprint: str
+    membership_fingerprint: str
+    labels: list[str]
+    architecture: str
+    cohort_hash: str | None = None
+    best_epoch: int = -1
+    best_val_macro_auroc: float = float("nan")
+    n_train: int = 0
+    n_val: int = 0
+
+    def as_dict(self) -> dict:
+        """Return the provenance as a plain dictionary."""
+        return dict(vars(self))
+
+    def assert_matches(
+        self,
+        *,
+        split_fingerprint: str,
+        membership_fingerprint: str | None = None,
+        cohort_hash: str | None = None,
+    ) -> None:
+        """Raise unless the partition in hand is the one this model saw.
+
+        Raises
+        ------
+        TrainError
+            On any mismatch, naming what differs.
+        """
+        if split_fingerprint != self.split_fingerprint:
+            raise TrainError(
+                f"{self.site} fold {self.fold}: trained under fold mapping "
+                f"{self.split_fingerprint}, but {split_fingerprint} is in hand. "
+                "Patients it trained on are now in its test fold."
+            )
+        if (membership_fingerprint is not None
+                and membership_fingerprint != self.membership_fingerprint):
+            raise TrainError(
+                f"{self.site} fold {self.fold}: folds match but the train/validation "
+                f"split does not ({self.membership_fingerprint} at training, "
+                f"{membership_fingerprint} now)."
+            )
+        if (cohort_hash is not None and self.cohort_hash is not None
+                and cohort_hash != self.cohort_hash):
+            raise TrainError(
+                f"{self.site} fold {self.fold}: trained on cohort "
+                f"{self.cohort_hash}, but {cohort_hash} is in hand."
+            )
+
+
+def save_checkpoint(
+    model,
+    provenance: CheckpointProvenance,
+    directory: str | Path,
+    *,
+    state: dict | None = None,
+) -> Path:
+    """Write weights and provenance to one file and return its path."""
+    import torch
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{provenance.site}_fold{provenance.fold}.pt"
+    torch.save(
+        {
+            "state_dict": state if state is not None else model.state_dict(),
+            "provenance": provenance.as_dict(),
+        },
+        path,
+    )
+    return path
+
+
+def load_checkpoint(
+    path: str | Path,
+    n_labels: int,
+    architecture: str,
+    *,
+    split_fingerprint: str | None = None,
+    membership_fingerprint: str | None = None,
+    cohort_hash: str | None = None,
+    require_provenance: bool = True,
+):
+    """Load a checkpoint, refusing one trained under a different partition.
+
+    Parameters
+    ----------
+    split_fingerprint, membership_fingerprint, cohort_hash
+        Partition to evaluate under. Omitting them skips the check.
+    require_provenance
+        Refuse a checkpoint saved without provenance.
+
+    Returns
+    -------
+    (model, provenance)
+
+    Raises
+    ------
+    TrainError
+        If the file is absent, carries no provenance, or was trained under a
+        different partition.
+    """
+    import torch
+
+    path = Path(path)
+    if not path.exists():
+        raise TrainError(f"no checkpoint at {path}")
+
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict) or "provenance" not in payload:
+        if require_provenance:
+            raise TrainError(
+                f"{path.name} carries no provenance and cannot be shown to be "
+                "out-of-fold for anyone; retrain it"
+            )
+        model = build_model(architecture, n_labels, pretrained=False)
+        model.load_state_dict(payload)
+        return model, None
+
+    provenance = CheckpointProvenance(**payload["provenance"])
+    if split_fingerprint is not None:
+        provenance.assert_matches(
+            split_fingerprint=split_fingerprint,
+            membership_fingerprint=membership_fingerprint,
+            cohort_hash=cohort_hash,
+        )
+    model = build_model(architecture, n_labels, pretrained=False)
+    model.load_state_dict(payload["state_dict"])
+    return model, provenance
 
 
 @dataclass
@@ -108,14 +251,33 @@ class TrainingHistory:
 def positive_weights(
     labels: np.ndarray, *, cap: float = 20.0
 ) -> np.ndarray:
-    """Per-label ``negatives / positives``, capped.
+    """Per-label ``negatives / positives``, bounded to ``[1, cap]``.
 
-    Computed from the training fold alone. The cap matters: a label at 0.2%
-    prevalence would otherwise earn a weight near 500, and the resulting gradients
-    swamp every other label in a multi-label head.
+    Computed from the training fold alone.
+
+    Both bounds are load-bearing. The cap stops a label at 0.2% prevalence earning a
+    weight near 500, whose gradients would swamp every other label in a shared
+    multi-label head.
+
+    The floor of 1 matters for a reason specific to these labels. They are
+    mention-based: an unmentioned finding is *missing*, not negative, so a label can
+    carry far more positives than explicit negatives. Atelectasis at MIMIC has
+    thousands of positives against a handful of recorded negatives, and the raw ratio
+    is then about 0.003 - which would multiply the positive-class loss by almost
+    zero and leave the model unable to learn the label at all. Weighting exists to
+    raise the cost of missing rare positives; it must never lower it.
 
     Missing entries are excluded from both counts, so a label's weight reflects the
     images where it was actually recorded.
+
+    Examples
+    --------
+    >>> rare = np.zeros((1000, 1)); rare[:10] = 1
+    >>> float(positive_weights(rare)[0])          # 99:1 negatives, capped
+    20.0
+    >>> lopsided = np.full((1000, 1), np.nan); lopsided[:900] = 1; lopsided[900:910] = 0
+    >>> float(positive_weights(lopsided)[0])      # floored, never below 1
+    1.0
     """
     weights = np.ones(labels.shape[1], dtype=np.float32)
     for j in range(labels.shape[1]):
@@ -301,6 +463,9 @@ def train_fold(
     checkpoint_dir: str | Path | None = None,
     device: str | None = None,
     progress: Callable[[str], None] = print,
+    split_fingerprint: str | None = None,
+    membership_fingerprint: str | None = None,
+    cohort_hash: str | None = None,
 ) -> tuple[object, TrainingHistory]:
     """Train one fold and return the best model by validation macro-AUROC.
 
@@ -308,6 +473,12 @@ def train_fold(
     schedule, worth a point or two of AUROC over a flat rate and not tuned to these
     data. Training stops when validation macro-AUROC has not improved for
     ``patience`` epochs, and the returned model is the best epoch's, not the last.
+
+    Parameters
+    ----------
+    split_fingerprint, membership_fingerprint, cohort_hash
+        Partition being trained under, recorded in the checkpoint so a later
+        mismatch is refused.
 
     Raises
     ------
@@ -428,7 +599,24 @@ def train_fold(
     if checkpoint_dir is not None:
         directory = Path(checkpoint_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        torch.save(best_state, directory / f"{site}_fold{fold}.pt")
+        provenance = CheckpointProvenance(
+            site=site, fold=fold,
+            split_fingerprint=split_fingerprint or "",
+            membership_fingerprint=membership_fingerprint or "",
+            labels=list(config.labels),
+            architecture=config.architecture,
+            cohort_hash=cohort_hash,
+            best_epoch=history.best_epoch,
+            best_val_macro_auroc=float(history.best_val_macro_auroc),
+            n_train=len(train_frame), n_val=len(val_frame),
+        )
+        if not split_fingerprint:
+            progress(
+                "  WARNING: no split fingerprint recorded. This checkpoint cannot "
+                "prove which patients it trained on, and will be refused by "
+                "load_checkpoint."
+            )
+        save_checkpoint(model, provenance, directory, state=best_state)
         history.to_frame().to_csv(directory / f"{site}_fold{fold}_history.csv", index=False)
         (directory / f"{site}_fold{fold}_config.json").write_text(
             json.dumps({k: str(v) for k, v in vars(config).items()}, indent=2)

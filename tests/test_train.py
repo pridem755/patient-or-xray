@@ -105,8 +105,8 @@ class TestMaskedLoss:
     def test_positive_weight_raises_the_cost_of_missed_positives(self):
         import torch
 
-        logits = torch.full((8, 1), -3.0)       
-        targets = torch.ones(8, 1)                  
+        logits = torch.full((8, 1), -3.0)          # confident negatives
+        targets = torch.ones(8, 1)                  # all actually positive
         plain = float(masked_bce_loss(logits, targets))
         weighted = float(masked_bce_loss(logits, targets, torch.tensor([5.0])))
         assert weighted > plain
@@ -115,8 +115,8 @@ class TestMaskedLoss:
 class TestPositiveWeights:
     def test_rare_labels_get_larger_weights(self):
         labels = np.zeros((1000, 2))
-        labels[:500, 0] = 1        
-        labels[:10, 1] = 1         
+        labels[:500, 0] = 1        # 50% prevalence
+        labels[:10, 1] = 1         # 1% prevalence
         weights = positive_weights(labels)
         assert weights[1] > weights[0]
 
@@ -134,6 +134,37 @@ class TestPositiveWeights:
 
     def test_label_without_positives_keeps_weight_one(self):
         assert positive_weights(np.zeros((50, 1)))[0] == 1.0
+
+    def test_weights_are_floored_at_one(self):
+        """Mention-based labels can hold more positives than explicit negatives.
+
+        Atelectasis at MIMIC has thousands of positives against a handful of recorded
+        negatives; an unfloored ratio would be about 0.003, multiplying the
+        positive-class loss by almost zero so the label could never be learned.
+        """
+        labels = np.full((10000, 1), np.nan)
+        labels[:7877] = 1.0
+        labels[7877:7900] = 0.0
+        assert positive_weights(labels)[0] == 1.0
+
+    def test_weighting_never_penalises_a_common_label(self):
+        """Weighting raises the cost of missing rare positives; it must not lower it."""
+        labels = np.zeros((1000, 1))
+        labels[:900] = 1.0          # 90% positive
+        assert positive_weights(labels)[0] >= 1.0
+
+    def test_a_floored_weight_still_trains_the_label(self):
+        """A weight of zero would silently remove a label from the loss."""
+        import torch
+
+        logits = torch.zeros(8, 1, requires_grad=True)
+        targets = torch.ones(8, 1)
+        labels = np.full((100, 1), np.nan)
+        labels[:90] = 1.0
+        labels[90:92] = 0.0
+        weight = torch.tensor(positive_weights(labels))
+        masked_bce_loss(logits, targets, weight).backward()
+        assert logits.grad.abs().sum() > 0
 
 
 class TestMacroAuroc:
@@ -259,3 +290,141 @@ class TestPredict:
         subset = frame.iloc[[5, 1, 9]]
         out = predict(model, subset, cache, config)
         assert list(out["patient_id"]) == list(subset["patient_id"])
+
+
+class TestCheckpointProvenance:
+    """A checkpoint must prove which patients it trained on."""
+
+    def _provenance(self, **overrides):
+        from pxr.model.train import CheckpointProvenance
+
+        base = dict(
+            site="chexpert", fold=0,
+            split_fingerprint="aaaaaaaaaaaaaaaa",
+            membership_fingerprint="bbbbbbbbbbbbbbbb",
+            labels=list(LABELS), architecture="densenet121",
+            cohort_hash="6d409398c48a", best_epoch=4,
+            best_val_macro_auroc=0.8458, n_train=100, n_val=20,
+        )
+        base.update(overrides)
+        return CheckpointProvenance(**base)
+
+    def _saved(self, tmp_path, **overrides):
+        from pxr.model.train import save_checkpoint
+
+        model = build_model("densenet121", len(LABELS), pretrained=False)
+        return save_checkpoint(model, self._provenance(**overrides), tmp_path)
+
+    def test_the_matching_partition_loads(self, tmp_path):
+        from pxr.model.train import load_checkpoint
+
+        path = self._saved(tmp_path)
+        model, provenance = load_checkpoint(
+            path, len(LABELS), "densenet121",
+            split_fingerprint="aaaaaaaaaaaaaaaa",
+            membership_fingerprint="bbbbbbbbbbbbbbbb")
+        assert model is not None
+        assert provenance.best_val_macro_auroc == pytest.approx(0.8458)
+
+    def test_a_different_fold_assignment_is_refused(self, tmp_path):
+        from pxr.model.train import load_checkpoint
+
+        path = self._saved(tmp_path)
+        with pytest.raises(TrainError, match="fold mapping"):
+            load_checkpoint(path, len(LABELS), "densenet121",
+                            split_fingerprint="zzzzzzzzzzzzzzzz")
+
+    def test_a_different_validation_split_is_refused(self, tmp_path):
+        """Folds can match while the stopping epoch was chosen elsewhere."""
+        from pxr.model.train import load_checkpoint
+
+        path = self._saved(tmp_path)
+        with pytest.raises(TrainError, match="train/validation"):
+            load_checkpoint(path, len(LABELS), "densenet121",
+                            split_fingerprint="aaaaaaaaaaaaaaaa",
+                            membership_fingerprint="zzzzzzzzzzzzzzzz")
+
+    def test_a_different_cohort_is_refused(self, tmp_path):
+        from pxr.model.train import load_checkpoint
+
+        path = self._saved(tmp_path)
+        with pytest.raises(TrainError, match="cohort"):
+            load_checkpoint(path, len(LABELS), "densenet121",
+                            split_fingerprint="aaaaaaaaaaaaaaaa",
+                            membership_fingerprint="bbbbbbbbbbbbbbbb",
+                            cohort_hash="ffffffffffff")
+
+    def test_a_checkpoint_without_provenance_is_refused(self, tmp_path):
+        """Legacy files cannot be shown to be out-of-fold for anyone."""
+        import torch
+
+        from pxr.model.train import load_checkpoint
+
+        model = build_model("densenet121", len(LABELS), pretrained=False)
+        path = tmp_path / "legacy_fold0.pt"
+        torch.save(model.state_dict(), path)
+        with pytest.raises(TrainError, match="no provenance"):
+            load_checkpoint(path, len(LABELS), "densenet121",
+                            split_fingerprint="aaaaaaaaaaaaaaaa")
+
+    def test_a_legacy_checkpoint_can_be_loaded_deliberately(self, tmp_path):
+        """Refusal is the default but can be waived explicitly."""
+        import torch
+
+        from pxr.model.train import load_checkpoint
+
+        model = build_model("densenet121", len(LABELS), pretrained=False)
+        path = tmp_path / "legacy_fold0.pt"
+        torch.save(model.state_dict(), path)
+        loaded, provenance = load_checkpoint(
+            path, len(LABELS), "densenet121", require_provenance=False)
+        assert loaded is not None and provenance is None
+
+    def test_omitting_the_fingerprint_skips_the_check(self, tmp_path):
+        """A plain load stays possible; the fingerprint is what protects."""
+        from pxr.model.train import load_checkpoint
+
+        path = self._saved(tmp_path)
+        model, provenance = load_checkpoint(path, len(LABELS), "densenet121")
+        assert provenance.site == "chexpert"
+
+    def test_a_missing_file_raises(self, tmp_path):
+        from pxr.model.train import load_checkpoint
+
+        with pytest.raises(TrainError, match="no checkpoint"):
+            load_checkpoint(tmp_path / "absent.pt", len(LABELS), "densenet121")
+
+    def test_weights_and_provenance_travel_in_one_file(self, tmp_path):
+        """A sidecar could be deleted while the weights still load."""
+        path = self._saved(tmp_path)
+        assert path.exists()
+        assert not list(tmp_path.glob("*_provenance.json"))
+
+    def test_train_fold_records_the_fingerprints(self, frame, cache, config,
+                                                 tmp_path, monkeypatch):
+        from pxr.model.train import load_checkpoint
+
+        monkeypatch.setattr("pxr.model.train.build_model",
+                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
+        train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
+                   site="test", fold=1, checkpoint_dir=tmp_path,
+                   split_fingerprint="1234567890abcdef",
+                   membership_fingerprint="fedcba0987654321",
+                   cohort_hash="deadbeefcafe",
+                   progress=lambda _: None)
+        _, provenance = load_checkpoint(
+            tmp_path / "test_fold1.pt", len(config.labels), config.architecture,
+            split_fingerprint="1234567890abcdef",
+            membership_fingerprint="fedcba0987654321")
+        assert provenance.cohort_hash == "deadbeefcafe"
+        assert provenance.labels == list(config.labels)
+
+    def test_train_fold_warns_when_no_fingerprint_is_given(self, frame, cache, config,
+                                                           tmp_path, monkeypatch):
+        monkeypatch.setattr("pxr.model.train.build_model",
+                            lambda a, n, pretrained=True: build_model(a, n, pretrained=False))
+        messages = []
+        train_fold(frame.iloc[:40], frame.iloc[40:], cache, config,
+                   site="test", fold=2, checkpoint_dir=tmp_path,
+                   progress=messages.append)
+        assert any("no split fingerprint" in m for m in messages)
