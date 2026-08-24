@@ -24,17 +24,14 @@ __all__ = [
     "MIN_POSITIVES_PER_CELL",
     "MAX_REWEIGHT_DISTANCE",
     "MAX_REWEIGHT_RATIO",
+    "MAX_DROPPED_SHARE",
     "false_negative_rate",
     "group_gap",
     "within_view_gaps",
-    "standardise_rate",
     "standardised_gap",
-    "delta_gap",
-    "positivity_report",
     "interaction_model",
     "holm_correct",
     "benjamini_hochberg",
-    "analyse_label",
 ]
 
 EQUIVALENCE_MARGIN = 0.02
@@ -43,13 +40,18 @@ MIN_POSITIVES_PER_CELL = 10
 
 MAX_REWEIGHT_RATIO = 3.0
 
+MAX_DROPPED_SHARE = 0.05
+
 MAX_REWEIGHT_DISTANCE = 0.30
 
 DEFAULT_ADJUSTMENT_STRATA: tuple[str, ...] = ("age_band", "sex")
 
 DEFAULT_AGE_BANDS: tuple[int, ...] = (18, 40, 60, 80, 121)
 DEFAULT_AGE_BAND_LABELS: tuple[str, ...] = ("18-39", "40-59", "60-79", "80+")
+
 DEFAULT_REFERENCE_MIX: dict[str, float] = {"AP": 0.5, "PA": 0.5}
+
+_ALPHA_TOLERANCE = 1e-12
 
 
 class FairnessError(ValueError):
@@ -107,6 +109,7 @@ class StandardisedGap:
     equivalence_margin: float = EQUIVALENCE_MARGIN
     usable_replicates: int = 0
     attempted_replicates: int = 0
+    replicates_with_dropped_strata: int = 0
 
     @property
     def verdict(self) -> str:
@@ -148,6 +151,7 @@ class StandardisedGap:
             "equivalence_margin": self.equivalence_margin,
             "usable_replicates": self.usable_replicates,
             "attempted_replicates": self.attempted_replicates,
+            "replicates_with_dropped_strata": self.replicates_with_dropped_strata,
             "n_a": self.n_a, "n_b": self.n_b,
         }
 
@@ -364,7 +368,10 @@ def standardise_rate(
     reference: dict[str, float] | None = None,
     view_col: str = "view",
 ) -> float:
-    """False-negative rate under a common acquisition mixture.
+    """Superseded: rate under a common acquisition mixture.
+
+    The primary standardisation is :func:`standardise_by_strata`, which
+    reweights acquisition arms to a common demographic distribution.
 
     Direct standardisation: the within-view rates are kept as observed and reweighted
     to the reference mixture. Nothing is dropped and no patient is duplicated - only
@@ -395,7 +402,9 @@ def positivity_report(
     min_positives: int = MIN_POSITIVES_PER_CELL,
     max_reweight_distance: float = MAX_REWEIGHT_DISTANCE,
 ) -> tuple[bool, str, pd.DataFrame]:
-    """Can both groups be reweighted to the reference mixture without extrapolating?
+    """Superseded: positivity for the demographic-primary design.
+
+    The primary check is :func:`demographic_support`.
 
     Two distinct problems, both invisible to a power calculation.
 
@@ -462,7 +471,7 @@ def standardised_gap(
     return rate_b - rate_a
 
 
-def delta_gap(
+def _legacy_delta_gap(
     frame: pd.DataFrame,
     label: str,
     stratum: str,
@@ -477,7 +486,11 @@ def delta_gap(
     min_positives_for_positivity: int = MIN_POSITIVES_PER_CELL,
     equivalence_margin: float = EQUIVALENCE_MARGIN,
 ) -> StandardisedGap:
-    """Raw gap, standardised gap, and their difference, with a paired bootstrap.
+    """Superseded: demographic-primary ΔGap, retained for the supplementary lane.
+
+    The primary analysis is :func:`analyse_acquisition`. This standardises
+    demographic groups to a common acquisition mixture, which is the previous
+    design's estimand.
 
     Each replicate resamples patients *once* and recomputes both gaps from the same
     resample, so the correlation between them is preserved. Differencing two
@@ -506,7 +519,7 @@ def delta_gap(
     for _ in range(replicates):
         order = rng.integers(0, n_positive, n_positive)
         r, st = _gaps_from_arrays(arrays, order, reference)
-
+       
         if np.isnan(r) or np.isnan(st):
             discarded += 1
             continue
@@ -582,13 +595,44 @@ def add_age_band(
     edges: tuple[int, ...] = DEFAULT_AGE_BANDS,
     labels: tuple[str, ...] = DEFAULT_AGE_BAND_LABELS,
     column: str = "age_band",
+    on_unbanded: str = "raise",
 ) -> pd.DataFrame:
-    """Attach the standardisation age bands, from the pre-specified edges."""
+    """Attach the standardisation age bands, from the pre-specified edges.
+
+    Parameters
+    ----------
+    on_unbanded
+        What to do with an age that is missing or outside ``edges``.
+        ``"raise"`` refuses; ``"drop"`` removes those rows. An unbanded age must
+        not reach the analysis, where it would form a stratum of its own and be
+        given a standardisation weight.
+
+    Raises
+    ------
+    FairnessError
+        If ``age`` is absent, or rows cannot be banded under ``"raise"``.
+    """
     if "age" not in frame.columns:
         raise FairnessError("frame has no 'age' column to band")
+    if on_unbanded not in ("raise", "drop"):
+        raise FairnessError(f"unknown on_unbanded mode: {on_unbanded!r}")
+
     out = frame.copy()
-    out[column] = pd.cut(out["age"], bins=list(edges), labels=list(labels),
-                         right=False, include_lowest=True).astype(str)
+    banded = pd.cut(out["age"], bins=list(edges), labels=list(labels),
+                    right=False, include_lowest=True)
+    unbanded = banded.isna()
+    if unbanded.any():
+        if on_unbanded == "raise":
+            ages = out.loc[unbanded, "age"]
+            raise FairnessError(
+                f"{int(unbanded.sum())} row(s) have an age outside {edges[0]}-"
+                f"{edges[-1] - 1} or missing (e.g. {ages.head(3).tolist()}); "
+                "band them explicitly or pass on_unbanded='drop'"
+            )
+        out = out.loc[~unbanded].copy()
+        banded = banded.loc[~unbanded]
+
+    out[column] = banded.astype(str)
     return out
 
 
@@ -728,6 +772,7 @@ def analyse_acquisition(
     min_positives: int = MIN_POSITIVES_PER_CELL,
     max_reweight_distance: float = MAX_REWEIGHT_DISTANCE,
     max_reweight_ratio: float = MAX_REWEIGHT_RATIO,
+    max_dropped_share: float = MAX_DROPPED_SHARE,
 ) -> AcquisitionAnalysis:
     """The study's primary analysis: is it the patient, or is it the X-ray?
 
@@ -736,19 +781,17 @@ def analyse_acquisition(
     1. ``Gap_raw = FNR_AP − FNR_PA`` — do AP films miss more disease?
     2. ``Gap_standardised`` — the same difference with both arms reweighted to the
        site's own demographic distribution, so they are comparable on age and sex.
-    3. ``ΔGap = Gap_raw − Gap_standardised`` — how much of the disparity was the
-       patients rather than the acquisition.
+    3. ``ΔGap = Gap_raw − Gap_standardised`` — how much the observed AP-PA
+       disparity changes once measured age and sex composition is equalised.
+       Severity, mobility, positioning, equipment and care setting are
+       unmeasured, so this does not establish acquisition causality.
 
-    A single patient-level bootstrap serves all three. Beyond being cheaper than
-    three separate ones, it is what makes the interval on ΔGap correct: the raw and
-    standardised gaps come from the same patients and are strongly correlated, so
-    estimating them independently and differencing would badly overstate the
-    uncertainty on the quantity the conclusion rests on.
-
-    No interaction model and no within-view demographic gaps are computed here. Those
-    remain available as :func:`interaction_model` and :func:`within_view_gaps` for the
-    supplementary analyses, but the primary sequence is deliberately narrow: raw gap,
-    standardisation, replication.
+    One patient-level bootstrap serves all three, so the correlation between the
+    raw and standardised gaps reaches the interval on their difference. Each
+    replicate also rebuilds the reference distribution from its own resample: the
+    standardisation target is estimated, and holding it fixed would omit its
+    sampling error from the interval on ΔGap. The point estimate uses the
+    observed-sample reference.
     """
     notes: list[str] = []
     truth, predicted = f"{label}_true", f"{label}_predicted"
@@ -758,7 +801,6 @@ def analyse_acquisition(
 
     raw_estimate = acquisition_gap(frame, label, view_col=view_col,
                                    levels=levels, site=site)
-    reference = reference_distribution(frame, label, strata=strata)
     ok, note, support = demographic_support(
         frame, label, strata=strata, view_col=view_col, levels=levels,
         min_positives=min_positives, max_reweight_distance=max_reweight_distance,
@@ -770,45 +812,70 @@ def analyse_acquisition(
     missed = (positives[predicted] == 0).to_numpy()
     is_ref = (positives[view_col] == levels[0]).to_numpy()
     is_exp = (positives[view_col] == levels[1]).to_numpy()
-    stratum_key = np.array([
-        tuple(row) for row in positives[list(strata)].to_numpy()
-    ], dtype=object)
-    keys = list(reference.index)
-    weights = np.array([float(reference[k]) for k in keys])
-    membership = np.stack([
-        np.array([tuple(k if isinstance(k, tuple) else (k,)) == tuple(s)
-                  for s in stratum_key])
-        for k in keys
-    ]) if keys else np.zeros((0, len(missed)), dtype=bool)
+    stratum_code, _ = pd.factorize(
+        pd.MultiIndex.from_frame(positives[list(strata)])
+    )
+    n_strata = int(stratum_code.max()) + 1 if len(stratum_code) else 0
 
-    def gaps(order: np.ndarray | None) -> tuple[float, float]:
+    def gaps(order: np.ndarray | None) -> tuple[float, float, int]:
+        """Raw and standardised gaps for one resample, and strata dropped.
+
+        The reference is rebuilt from ``order`` rather than held fixed, so its
+        sampling error enters the interval. A stratum absent from either arm in
+        this resample is excluded and the remaining weights renormalised, rather
+        than the whole replicate being discarded: discarding would retain only
+        the resamples in which thin strata happened to survive.
+        """
         m = missed if order is None else missed[order]
         ref = is_ref if order is None else is_ref[order]
         exp = is_exp if order is None else is_exp[order]
-        mem = membership if order is None else membership[:, order]
+        code = stratum_code if order is None else stratum_code[order]
 
         raw = _rate(m, exp) - _rate(m, ref)
-        standardised = 0.0
-        for arm, sign in ((exp, 1.0), (ref, -1.0)):
-            total = 0.0
-            for row, weight in zip(mem, weights, strict=True):
-                cell = arm & row
-                if not cell.any():
-                    return raw, float("nan")
-                total += weight * float(m[cell].mean())
-            standardised += sign * total
-        return raw, standardised
+        if not n_strata:
+            return raw, float("nan"), 0
 
-    raw_point, std_point = gaps(None)
+        counts = np.bincount(code, minlength=n_strata)
+        rates = np.zeros((2, n_strata))
+        usable = np.zeros(n_strata, dtype=bool)
+        for stratum in range(n_strata):
+            if counts[stratum] == 0:
+                continue
+            in_stratum = code == stratum
+            cells = (exp & in_stratum, ref & in_stratum)
+            if not (cells[0].any() and cells[1].any()):
+                continue
+            rates[0, stratum] = float(m[cells[0]].mean())
+            rates[1, stratum] = float(m[cells[1]].mean())
+            usable[stratum] = True
+
+        dropped = int((counts > 0).sum() - usable.sum())
+        weights = counts * usable
+        total_weight = weights.sum()
+        if total_weight == 0:
+            return raw, float("nan"), dropped
+
+        weights = weights / total_weight
+        standardised = float((weights * (rates[0] - rates[1])).sum())
+        return raw, standardised, dropped
+
+    raw_point, std_point, point_dropped = gaps(None)
+    if point_dropped:
+        notes.append(
+            f"{point_dropped} stratum/strata absent from one arm and excluded "
+            "from the point estimate"
+        )
 
     rng = np.random.default_rng(seed)
     n = len(missed)
     raw_draws, std_draws, delta_draws = [], [], []
+    replicates_with_dropped = 0
     for _ in range(replicates):
         order = rng.integers(0, n, n)
-        r, st = gaps(order)
+        r, st, dropped = gaps(order)
         if np.isnan(r) or np.isnan(st):
             continue
+        replicates_with_dropped += bool(dropped)
         raw_draws.append(r)
         std_draws.append(st)
         delta_draws.append(r - st)
@@ -833,17 +900,30 @@ def analyse_acquisition(
         usable_replicates=len(delta_draws), attempted_replicates=replicates,
         n_a=raw_estimate.n_a, n_b=raw_estimate.n_b,
     )
+    standardised.replicates_with_dropped_strata = replicates_with_dropped
+    if replicates_with_dropped:
+        share = replicates_with_dropped / max(1, replicates)
+        notes.append(
+            f"{replicates_with_dropped} of {replicates} replicates "
+            f"({share:.1%}) excluded a stratum absent from one arm"
+        )
+        if share > max_dropped_share:
+            notes.append(
+                f"stratum exclusion exceeded {max_dropped_share:.0%}; the "
+                "standardised estimate rests on an unstable stratification"
+            )
+            standardised.positivity_ok = False
     if len(delta_draws) < replicates:
         notes.append(
-            f"{replicates - len(delta_draws)} of {replicates} bootstrap replicates "
-            "lost a demographic stratum in one arm and were discarded"
+            f"{replicates - len(delta_draws)} of {replicates} replicates yielded no "
+            "usable stratum and were discarded"
         )
     return AcquisitionAnalysis(label=label, site=site, raw=raw_estimate,
                                standardised=standardised, support=support, notes=notes)
 
 
 # --------------------------------------------------------------------------- #
-# Interaction 
+# Interaction (supplementary)
 # --------------------------------------------------------------------------- #
 
 
@@ -891,7 +971,7 @@ def interaction_model(
     positives["error"] = (positives[predicted] == 0).astype(int)
     if positives["error"].nunique() < 2:
         raise FairnessError(f"{label}: the model made no errors, or only errors")
-    
+
     cells = positives.groupby([stratum, view_col])["error"].agg(["size", "sum"])
     cells["non_events"] = cells["size"] - cells["sum"]
     empty = cells[(cells["sum"] == 0) | (cells["non_events"] == 0)]
@@ -954,8 +1034,10 @@ def holm_correct(p_values: list[float], alpha: float = 0.05) -> pd.DataFrame:
     for rank, idx in enumerate(order):
         running = max(running, (m - rank) * values[idx])
         adjusted[idx] = min(1.0, running)
+    
     return pd.DataFrame({
-        "p_value": values, "p_adjusted": adjusted, "reject": adjusted < alpha,
+        "p_value": values, "p_adjusted": adjusted,
+        "reject": adjusted <= alpha + _ALPHA_TOLERANCE,
     })
 
 
@@ -976,7 +1058,8 @@ def benjamini_hochberg(p_values: list[float], alpha: float = 0.05) -> pd.DataFra
         running = min(running, m / (rank + 1) * values[idx])
         adjusted[idx] = min(1.0, running)
     return pd.DataFrame({
-        "p_value": values, "p_adjusted": adjusted, "reject": adjusted < alpha,
+        "p_value": values, "p_adjusted": adjusted,
+        "reject": adjusted <= alpha + _ALPHA_TOLERANCE,
     })
 
 
@@ -999,7 +1082,7 @@ class LabelAnalysis:
     notes: list[str] = field(default_factory=list)
 
 
-def analyse_label(
+def _legacy_analyse_label(
     frame: pd.DataFrame,
     label: str,
     stratum: str,
@@ -1012,7 +1095,9 @@ def analyse_label(
     ci: float = 0.95,
     seed: int = 42,
 ) -> LabelAnalysis:
-    """Run the full analysis for one label, site, and contrast.
+    """Superseded: demographic-primary analysis, retained for the supplementary lane.
+
+    The primary analysis is :func:`analyse_acquisition`.
 
     Raw gap, within-view gaps, the adjusted interaction model, and the standardised
     gap with ΔGap. Failures in any single component are recorded as notes rather than
@@ -1032,8 +1117,9 @@ def analyse_label(
             block, label, stratum, levels, replicates=replicates, ci=ci, seed=seed)
         views.append(estimate)
 
-    standardised = delta_gap(frame, label, stratum, levels, site=site,
-                             reference=reference, replicates=replicates, ci=ci, seed=seed)
+    standardised = _legacy_delta_gap(frame, label, stratum, levels, site=site,
+                                     reference=reference, replicates=replicates,
+                                     ci=ci, seed=seed)
 
     interaction = None
     try:
