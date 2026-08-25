@@ -242,7 +242,7 @@ class Config:
 
     @property
     def training_sites(self) -> list[str]:
-        """Sites that train their own model, one per institution."""
+        """Sites that train their own model. The study uses MIMIC-CXR alone."""
         return list(self.model.get("training_sites") or [self.model["primary_source"]])
 
     @property

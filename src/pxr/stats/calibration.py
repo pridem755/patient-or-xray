@@ -114,7 +114,7 @@ def fit_temperature(
         ``"raise"`` refuses to return an unfittable temperature. ``"identity"``
         returns 1.0 instead, leaving the scores untouched - appropriate where a label
         is genuinely near-degenerate in validation and the caller records the
-        fallback. Atelectasis at CheXpert is the motivating case: the findings section
+        fallback. Atelectasis is the motivating case: the findings section
         mentions the finding when present and rarely states its absence, leaving 29
         negatives against 1,249 positives, where a fitted temperature would reflect
         those 29 patients rather than the model's confidence.
@@ -366,8 +366,9 @@ def calibrate_fold(
 
         The default is ``"identity"`` because refusing costs more than it protects.
         A label can be perfectly usable for the study's estimand while being
-        uncalibratable: the AP-PA comparison needs positives, of which Atelectasis at
-        CheXpert has 1,249, but calibration needs negatives, of which it has 29. Since
+        uncalibratable: the AP-PA comparison needs positives, which a label may have
+        in thousands, while calibration needs explicit negatives, which the
+        mention-based vocabulary may record only a handful of times. Since
         temperature scaling is monotone it never changes the ranking, so a label left
         at ``T = 1`` still yields a valid threshold and a valid gap - only its
         *probabilities* stay overconfident. Refusing would demote a label after the

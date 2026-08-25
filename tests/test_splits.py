@@ -71,7 +71,7 @@ class TestAssignment:
         assert share.max() - share.min() < 0.20, f"remainder skew: {share}"
 
     def test_non_training_site_is_wholly_external(self):
-        out = assign_folds(make_cohort("nih"), is_training_site=False, stratify_by=STRATA)
+        out = assign_folds(make_cohort("site-c"), is_training_site=False, stratify_by=STRATA)
         assert set(out["fold"]) == {EXTERNAL_FOLD}
 
     def test_stratified_variables_stay_even(self):
@@ -175,13 +175,13 @@ class TestValidation:
     def _folds(self):
         return {
             "mimic-cxr": folded(site="mimic-cxr"),
-            "chexpert": folded(site="chexpert", seed=1),
-            "nih": assign_folds(make_cohort("nih"), is_training_site=False,
+            "site-b": folded(site="site-b", seed=1),
+            "site-c": assign_folds(make_cohort("site-c"), is_training_site=False,
                                 stratify_by=STRATA),
         }
 
     def test_valid_folds_pass(self):
-        report = validate_folds(self._folds(), training_sites=["mimic-cxr", "chexpert"])
+        report = validate_folds(self._folds(), training_sites=["mimic-cxr", "site-b"])
         assert report.ok.all(), report.to_string(index=False)
 
     def test_patient_in_two_folds_raises(self):
@@ -191,13 +191,13 @@ class TestValidation:
         dup["fold"] = (dup["fold"] + 1) % 5
         folds["mimic-cxr"] = pd.concat([leaked, dup], ignore_index=True)
         with pytest.raises(SplitError, match="more than one fold"):
-            validate_folds(folds, training_sites=["mimic-cxr", "chexpert"])
+            validate_folds(folds, training_sites=["mimic-cxr", "site-b"])
 
     def test_external_site_with_a_real_fold_is_flagged(self):
         folds = self._folds()
-        folds["nih"].loc[0, "fold"] = 2
-        report = validate_folds(folds, training_sites=["mimic-cxr", "chexpert"])
-        row = report[(report.site == "nih") & (report.check == "fold_membership")].iloc[0]
+        folds["site-c"].loc[0, "fold"] = 2
+        report = validate_folds(folds, training_sites=["mimic-cxr", "site-b"])
+        row = report[(report.site == "site-c") & (report.check == "fold_membership")].iloc[0]
         assert not row.ok and "wholly external" in row.note
 
 
@@ -620,13 +620,13 @@ class TestSplitFingerprint:
     def test_the_same_patients_at_two_sites_do_not_collide(self):
         """Patient identifiers are unique within an institution, not across them."""
         assigned = self._assigned()
-        elsewhere = assigned.assign(site="chexpert")
+        elsewhere = assigned.assign(site="site-b")
         assert split_fingerprint(assigned) != split_fingerprint(elsewhere)
 
     def test_site_can_be_given_explicitly(self):
         assigned = self._assigned().drop(columns=["site"])
         assert split_fingerprint(assigned, site="mimic-cxr") != \
-               split_fingerprint(assigned, site="chexpert")
+               split_fingerprint(assigned, site="site-b")
 
     def test_an_unscoped_fingerprint_is_refused(self):
         assigned = self._assigned().drop(columns=["site"])
@@ -635,7 +635,7 @@ class TestSplitFingerprint:
 
     def test_a_mixed_site_cohort_is_refused(self):
         assigned = self._assigned()
-        assigned.loc[:10, "site"] = "chexpert"
+        assigned.loc[:10, "site"] = "site-b"
         with pytest.raises(SplitError, match="spans"):
             split_fingerprint(assigned)
 

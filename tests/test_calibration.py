@@ -372,7 +372,7 @@ class TestUncalibratableLabels:
     """A label can be usable for the study while being uncalibratable.
 
     The AP-PA comparison needs positives; calibration needs negatives. Atelectasis at
-    CheXpert has 1,249 of the former and 29 of the latter, and its scores do not
+    A label may have 1,249 of the former and 29 of the latter, and its scores do not
     separate the classes in the direction the outcomes imply - so the likelihood
     improves indefinitely by flattening toward the base rate and there is no minimum
     to find.

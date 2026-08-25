@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -130,26 +131,23 @@ class CohortBuildResult:
 def canonical_image_key(
     values: pd.Series, depth: int = 1, pattern: str | None = None
 ) -> pd.Series:
-    """Reduce site-specific image identifiers to one comparable form.
+    """Reduce image identifiers to one comparable form.
 
-    The three sites identify images differently - NIH by filename, CheXpert by a
-    path, MIMIC by a bare ``dicom_id`` - so an image list and a metadata row can
-    denote the same radiograph yet fail to match as strings. This keeps the last
-    ``depth`` path components, drops any file extension, and lowercases the result,
-    giving one representation used on **both** sides of every comparison.
+    MIMIC-CXR names images by a bare ``dicom_id`` in its metadata, while the image
+    archive lists them as paths such as
+    ``files/p10/p10000032/s50414267/<dicom_id>.jpg``. The two denote the same
+    radiograph yet do not match as strings. This keeps the last ``depth`` path
+    components, drops any file extension, and lowercases the result, giving one
+    representation used on **both** sides of every comparison.
 
-    ``depth`` matters: CheXpert names every frontal image ``view1_frontal.jpg``, so
-    the filename alone is not unique and the identifying information lives in the
-    ``patientNNNNN/studyN/`` prefix. Sites therefore declare their own key depth
-    (``sites.<site>.image_key_depth``); a depth that is too shallow would silently
-    collapse many images onto one key.
+    ``depth`` is declared per site (``sites.<site>.image_key_depth``) and is 1 for
+    MIMIC, whose ``dicom_id`` is unique on its own. It is configurable because a
+    depth too shallow for a naming scheme would silently collapse many images onto
+    one key - which ``build_cache`` refuses rather than accepts.
 
-    ``pattern`` (``sites.<site>.image_key_pattern``) takes precedence and is the
-    robust option when the two sides use different separators or prefixes: the
-    capture groups are joined to form the key, so
-    ``train_patient1_study1_view1_frontal.jpg`` and
-    ``CheXpert-v1.0/train/patient1/study1/view1_frontal.jpg`` reduce to the same
-    value.
+    ``pattern`` (``sites.<site>.image_key_pattern``) takes precedence when set, for
+    archives whose separators or prefixes differ from the metadata: the capture
+    groups are joined to form the key. MIMIC does not need it.
 
     Examples
     --------
@@ -163,9 +161,11 @@ def canonical_image_key(
     text = values.astype("string").str.replace(r"\\", "/", regex=True)
 
     if pattern is not None:
-        extracted = text.str.extract(pattern)
-        if extracted.shape[1] == 0:  
+        # Checked before extracting: pandas raises its own ValueError on a
+        # group-less pattern, which says nothing about which config key is wrong.
+        if re.compile(pattern).groups == 0:
             raise CohortBuildError(f"image_key_pattern {pattern!r} has no capture groups")
+        extracted = text.str.extract(pattern)
         joined = extracted.iloc[:, 0].astype("string")
         for col in extracted.columns[1:]:
             joined = joined + "_" + extracted[col].astype("string")
@@ -209,149 +209,6 @@ def _require_schema(df: pd.DataFrame, cfg: Config, site: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Site loaders 
 # --------------------------------------------------------------------------- #
-
-
-def _load_nih(cfg: Config, metadata_dir: Path, flow: CohortFlow) -> pd.DataFrame:
-    """NIH ChestX-ray14: one file; findings expand from a pipe-delimited field."""
-    spec = cfg.sites["nih"]
-    raw = _read_csv(metadata_dir / spec["metadata_files"]["records"])
-    _require_columns(
-        raw,
-        ["Image Index", "Finding Labels", "Patient ID", "Patient Age", "Patient Gender",
-         "View Position"],
-        "nih",
-        "Data_Entry file",
-    )
-    flow.record("metadata_rows", len(raw), int(raw["Patient ID"].nunique()),
-                spec["metadata_files"]["records"])
-
-    schema = cfg.observation_schema("nih")
-    findings = raw["Finding Labels"].fillna("").str.split("|")
-
-    observed = {t for tokens in findings for t in tokens if t}
-    unknown = sorted(observed - set(schema))
-    if unknown:
-        warnings.warn(
-            f"nih: finding tokens present in the source but absent from the configured "
-            f"observation schema (possible schema drift): {unknown}",
-            stacklevel=2,
-        )
-
-    labels = pd.DataFrame(
-        {lab: findings.apply(lambda fs, lab=lab: float(lab in fs)) for lab in schema},
-        index=raw.index,
-    )
-
-    out = pd.DataFrame(
-        {
-            "patient_id": raw["Patient ID"].astype(str),
-            "study_id": raw["Image Index"].astype(str),
-            "image_id": raw["Image Index"].astype(str),
-            "view_raw": raw["View Position"].astype("string").str.strip().str.upper(),
-            # The NIH release contains frontal radiographs only.
-            "is_frontal": True,
-            "sex": raw["Patient Gender"].map({"M": "Male", "F": "Female"}).astype("string"),
-            "age": pd.to_numeric(raw["Patient Age"], errors="coerce"),
-        }
-    )
-    return pd.concat([out, labels], axis=1)
-
-
-def _read_label_jsonl(path: Path, cfg: Config, site: str) -> pd.DataFrame:
-    """Read a CheXbert JSONL label file (one JSON object per line).
-
-    CheXpert Plus ships pathology labels separately from the metadata CSV, as
-    newline-delimited JSON keyed by ``path_to_image``. Values follow the CheXpert
-    convention: ``1`` positive, ``0`` negative, ``-1`` uncertain, ``null`` not
-    mentioned in the report - and ``null`` is *not* a negative, so it stays missing.
-    """
-    if not path.exists():
-        raise CohortBuildError(f"required label file not found: {path}")
-    labels = pd.read_json(path, lines=True)
-    if "path_to_image" not in labels.columns:
-        raise CohortBuildError(
-            f"{site}: label file {path.name} has no 'path_to_image' key; "
-            f"found {sorted(labels.columns)[:8]}"
-        )
-    _require_schema(labels, cfg, site)
-    return labels
-
-
-def _load_chexpert(cfg: Config, metadata_dir: Path, flow: CohortFlow) -> pd.DataFrame:
-    """CheXpert Plus: metadata CSV joined to a separate CheXbert label file.
-
-    The Plus release separates concerns - the CSV holds report text, demographics
-    and acquisition metadata, while pathology labels live in a CheXbert JSONL. Both
-    are keyed by ``path_to_image``, so the join is exact.
-
-    Column names are read from ``sites.chexpert.columns`` rather than hard-coded,
-    because the original CheXpert release and the Plus release name the same fields
-    differently (``AP/PA`` vs ``ap_pa``, ``Path`` vs ``path_to_image``).
-    """
-    spec = cfg.sites["chexpert"]
-    files = spec["metadata_files"]
-    cols = spec.get("columns") or {}
-
-    def col(role: str, default: str) -> str:
-        return cols.get(role, default)
-
-    wanted = [files["records"]]
-    if files.get("records_extra"):
-        wanted.append(files["records_extra"])
-    raw = pd.concat([_read_csv(metadata_dir / n) for n in wanted], ignore_index=True)
-
-    image_col = col("image", "path_to_image")
-    _require_columns(
-        raw,
-        [image_col, col("frontal_lateral", "frontal_lateral"), col("view", "ap_pa"),
-         col("sex", "sex"), col("age", "age")],
-        "chexpert",
-        "records file",
-    )
-    flow.record("metadata_rows", len(raw), 0, " + ".join(wanted))
-
-    labels = _read_label_jsonl(metadata_dir / files["labels"], cfg, "chexpert")
-    probed = raw.merge(
-        labels, left_on=image_col, right_on="path_to_image", how="left",
-        validate="m:1", indicator=True,
-    )
-    n_unlabelled = int((probed["_merge"] == "left_only").sum())
-    merged = probed[probed["_merge"] == "both"].drop(columns="_merge")
-    flow.record(
-        "labels_joined", len(merged), 0,
-        f"{n_unlabelled} image rows had no entry in {Path(files['labels']).name}",
-    )
-
-    ids = merged[image_col].str.extract(r"(patient\d+)/(study\d+)/")
-    if ids[0].isna().any():
-        raise CohortBuildError(
-            f"chexpert: {int(ids[0].isna().sum())} image paths do not match the expected "
-            "'patientNNNNN/studyN/' structure, so identifiers cannot be derived"
-        )
-
-    partition_col = col("partition", "split")
-    if partition_col in merged.columns:
-        partition = merged[partition_col].astype("string")
-    else:
-        partition = (
-            merged[image_col].str.extract(r"(?:^|/)(train|valid|test)/", expand=False)
-            .astype("string")
-        )
-
-    out = pd.DataFrame(
-        {
-            "patient_id": ids[0].astype(str),
-            "study_id": (ids[0] + "/" + ids[1]).astype(str),
-            "image_id": merged[image_col].astype(str),
-            "view_raw": merged[col("view", "ap_pa")].astype("string").str.strip().str.upper(),
-            "is_frontal": merged[col("frontal_lateral", "frontal_lateral")]
-            .astype("string").str.strip().str.casefold().eq("frontal"),
-            "sex": merged[col("sex", "sex")].astype("string").str.strip(),
-            "age": pd.to_numeric(merged[col("age", "age")], errors="coerce"),
-            "source_partition": partition,
-        }
-    )
-    return pd.concat([out, merged[cfg.observation_schema("chexpert")].astype(float)], axis=1)
 
 
 def _load_mimic(cfg: Config, metadata_dir: Path, flow: CohortFlow) -> pd.DataFrame:
@@ -434,7 +291,7 @@ def _load_mimic(cfg: Config, metadata_dir: Path, flow: CohortFlow) -> pd.DataFra
     return pd.concat([out, merged[cfg.observation_schema("mimic-cxr")].astype(float)], axis=1)
 
 
-_LOADERS = {"nih": _load_nih, "chexpert": _load_chexpert, "mimic-cxr": _load_mimic}
+_LOADERS = {"mimic-cxr": _load_mimic}
 
 
 def load_site_metadata(
@@ -452,7 +309,7 @@ def load_site_metadata(
 
 
 def apply_uncertain_policy(df: pd.DataFrame, labels: Iterable[str], policy: str) -> pd.DataFrame:
-    """Resolve CheXpert-style uncertain labels (-1).
+    """Resolve uncertain labels (-1) from the CheXbert label vocabulary.
 
     ``nan``     -1 becomes NaN; the image leaves that label's denominator (primary).
     ``u_zeros`` -1 becomes 0; the pre-registered sensitivity variant.
@@ -551,8 +408,8 @@ def _derive_no_finding(df: pd.DataFrame, cfg: Config, site: str) -> pd.DataFrame
 
     A stricter rule - requiring every pathology to be *explicitly* negative - was
     considered and rejected on the data: these labels are mention-based, so no image
-    in the CheXpert cohort carries an explicit negative across all pathologies and
-    the strict rule yields zero positives. "Not mentioned" is therefore read as "not
+    in the cohort carries an explicit negative across all pathologies and the strict
+    rule yields zero positives. "Not mentioned" is therefore read as "not
     asserted positive", which the Methods must state: No Finding here means *no
     pathology was reported*, not *the radiograph was verified normal*.
     """
@@ -589,7 +446,7 @@ def verify_manifest(
     Run this first. A cohort build that silently matches a fraction of the held
     images is far more damaging than one that refuses to start, and the usual cause
     is an identifier-representation difference rather than absent metadata - held
-    CheXpert names are flattened with underscores, for instance, while the metadata
+    Archive names may be flattened or prefixed relative to the metadata,
     ``Path`` keeps directories.
 
     Returns
@@ -601,7 +458,7 @@ def verify_manifest(
 
     Examples
     --------
-    >>> verify_manifest("chexpert", cfg, "data/metadata/chexpert", names)  # doctest: +SKIP
+    >>> verify_manifest("mimic-cxr", cfg, "data/metadata/mimic-cxr", names)  # doctest: +SKIP
     """
     names = pd.Series(sorted(set(image_manifest)), dtype="string")
     if names.empty:
@@ -669,7 +526,7 @@ def build_cohort(
     Parameters
     ----------
     site
-        Configured site key, e.g. ``"nih"``.
+        Configured site key; ``"mimic-cxr"`` is the study's only site.
     cfg
         Loaded study configuration.
     metadata_dir
@@ -699,7 +556,8 @@ def build_cohort(
 
     Examples
     --------
-    >>> res = build_cohort("nih", cfg, "data/metadata/nih", image_manifest=names)  # doctest: +SKIP
+    >>> res = build_cohort("mimic-cxr", cfg, meta_dir,  # doctest: +SKIP
+    ...                     image_manifest=names)
     >>> print(res.flow)  # doctest: +SKIP
     >>> res.exclusion_summary()  # doctest: +SKIP
     """

@@ -61,10 +61,10 @@ def split_fingerprint(
     it.
 
     ``site`` is included in the digest, and is read from the cohort's ``site`` column
-    when not supplied. Patient identifiers are only unique within an institution -
-    CheXpert's ``patient00003`` and a MIMIC subject id could in principle collide
-    across a rename or a schema change - so a fingerprint that omitted the site could
-    declare two different institutions' partitions identical.
+    when not supplied. Patient identifiers are only unique within an institution, so
+    a fingerprint that omitted the site could declare two different institutions'
+    partitions identical. The study now uses one site, but the scoping is kept: it
+    costs nothing and it is the guarantee that makes a fingerprint self-describing.
     """
     if id_col not in cohort.columns:
         raise SplitError(f"cohort has no '{id_col}' column to fingerprint")
@@ -119,7 +119,7 @@ def membership_fingerprint(
 
     ``site`` and ``fold`` enter the digest for the same reason they do in
     :func:`split_fingerprint`: a membership fingerprint identifies one fold at one
-    institution, and two of them should never compare equal by coincidence.
+    site, and two of them should never compare equal by coincidence.
     """
     if len(role) != len(cohort):
         raise SplitError(

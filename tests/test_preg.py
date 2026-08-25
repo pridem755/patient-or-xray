@@ -38,7 +38,6 @@ def coupling():
 def cohorts():
     return pd.DataFrame([
         {"site": "mimic-cxr", "patients": "60,511", "AP": "41.7%"},
-        {"site": "chexpert", "patients": "64,608", "AP": "77.3%"},
     ])
 
 
@@ -56,11 +55,25 @@ class TestRendering:
         assert cfg.model["architecture"] in plan
         assert cfg.model["early_stopping"]["monitor"] in plan
 
-    def test_names_inferential_and_descriptive_sites(self, cfg, tiers, coupling, cohorts):
+    def test_names_the_single_inferential_site(self, cfg, tiers, coupling, cohorts):
         plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert cfg.inferential_sites == ["mimic-cxr"]
         for site in cfg.inferential_sites:
             assert site in plan
-        assert "does not decide which labels are confirmatory" in plan
+
+    def test_records_why_the_second_institution_was_withdrawn(self, cfg, tiers,
+                                                             coupling, cohorts):
+        """Section 17 of the refactor brief: keep an honest historical record."""
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert "0.51" in plan and "0.52" in plan
+        assert "not** established" in plan or "not established" in plan
+        assert "model validity, not by the MIMIC result" in plan
+
+    def test_does_not_claim_replication_or_transport(self, cfg, tiers, coupling, cohorts):
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts)
+        assert "No replication stage" in plan
+        assert "loses external replication" in plan
+        assert "none is offered as a substitute for it" in plan
 
     def test_records_all_three_outcomes_as_prespecified(self, cfg, tiers, coupling, cohorts):
         """None of the three is the hoped-for result; all are publishable."""

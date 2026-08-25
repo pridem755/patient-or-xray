@@ -135,7 +135,7 @@ def build_cache(
         the analysis population, not the archive.
     key_depth, key_pattern
         Passed to :func:`pxr.data.cohort.canonical_image_key`, from the site's
-        configuration. These must be the site's own values - CheXpert identifiers
+        configuration. These must be the site's own values - identifiers from another
         all share the stem ``view1_frontal``, so matching on the filename alone
         collapses the whole cohort onto one key.
     site, config_hash

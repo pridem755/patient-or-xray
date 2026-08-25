@@ -24,7 +24,7 @@ def make_cohort(n: int = 6) -> pd.DataFrame:
             "patient_id": [f"p{i}" for i in range(n)],
             "study_id": [f"s{i}" for i in range(n)],
             "image_id": [f"img{i}" for i in range(n)],
-            "site": pd.array(["nih"] * n, dtype="string"),
+            "site": pd.array(["site-c"] * n, dtype="string"),
             "view": pd.array(["AP", "PA"] * (n // 2), dtype="string"),
             "sex": pd.array(["Male", "Female"] * (n // 2), dtype="string"),
             "age": [45.0 + i for i in range(n)],
@@ -40,7 +40,7 @@ def make_cohort(n: int = 6) -> pd.DataFrame:
 
 def validate(df, **kw):
     kw.setdefault("observation_labels", OBSERVED)
-    kw.setdefault("expected_site", "nih")
+    kw.setdefault("expected_site", "site-c")
     kw.setdefault("expected_config_hash", HASH)
     kw.setdefault("strict", False)
     return validate_primary_cohort(df, ANALYSIS, **kw)
@@ -57,7 +57,7 @@ class TestValidCohort:
     def test_strict_returns_report_when_clean(self):
         r = validate_primary_cohort(
             make_cohort(), ANALYSIS, observation_labels=OBSERVED,
-            expected_site="nih", expected_config_hash=HASH, strict=True,
+            expected_site="site-c", expected_config_hash=HASH, strict=True,
         )
         assert r.n_rows == 6
 
@@ -95,7 +95,7 @@ class TestProvenance:
 
     def test_mixed_site_rejected(self):
         df = make_cohort()
-        df.loc[0, "site"] = "chexpert"
+        df.loc[0, "site"] = "site-b"
         r = validate(df)
         assert "provenance.site_not_constant" in codes(r)
 
@@ -195,7 +195,7 @@ class TestLabelIntegrity:
     def test_missing_observation_schema_warns(self):
         df = make_cohort()
         r = validate_primary_cohort(
-            df, ANALYSIS, expected_site="nih", expected_config_hash=HASH, strict=False
+            df, ANALYSIS, expected_site="site-c", expected_config_hash=HASH, strict=False
         )
         assert "labels.observation_schema_not_supplied" in codes(r)
         assert r.ok  # warning only
@@ -205,7 +205,7 @@ class TestLabelIntegrity:
         df = make_cohort().drop(columns=["No Finding"])
         r = validate_primary_cohort(
             df, labels, observation_labels=labels + ["Atelectasis"],
-            expected_site="nih", expected_config_hash=HASH, strict=False,
+            expected_site="site-c", expected_config_hash=HASH, strict=False,
         )
         assert "labels.no_finding_contradiction" not in codes(r)
 
@@ -242,7 +242,7 @@ class TestCohortShapes:
         df.loc[1, "study_id"] = df.loc[0, "study_id"]
         r = validate_repeated_image_cohort(
             df, ANALYSIS, observation_labels=OBSERVED,
-            expected_site="nih", expected_config_hash=HASH, strict=False,
+            expected_site="site-c", expected_config_hash=HASH, strict=False,
         )
         assert r.ok
 
@@ -251,7 +251,7 @@ class TestCohortShapes:
         df.loc[1, "image_id"] = df.loc[0, "image_id"]
         r = validate_repeated_image_cohort(
             df, ANALYSIS, observation_labels=OBSERVED,
-            expected_site="nih", expected_config_hash=HASH, strict=False,
+            expected_site="site-c", expected_config_hash=HASH, strict=False,
         )
         assert "identifiers.duplicate_image_id" in codes(r)
 
@@ -263,14 +263,14 @@ class TestStrictMode:
         with pytest.raises(ContractError) as exc:
             validate_primary_cohort(
                 df, ANALYSIS, observation_labels=OBSERVED,
-                expected_site="nih", expected_config_hash=HASH, strict=True,
+                expected_site="site-c", expected_config_hash=HASH, strict=True,
             )
         assert "view.invalid" in str(exc.value)
 
     def test_strict_tolerates_warnings(self):
         validate_primary_cohort(
             make_cohort(), ANALYSIS, observation_labels=OBSERVED,
-            expected_site="nih", expected_config_hash=HASH, strict=True,
+            expected_site="site-c", expected_config_hash=HASH, strict=True,
         )
 
 
@@ -283,7 +283,7 @@ class TestReportingTables:
     def test_inferential_table_has_demographic_rows(self):
         tab = inferential_cell_table(make_cohort(), ANALYSIS)
         assert set(tab.stratum.unique()) == {"sex", "age_bin"}
-        assert (tab.site == "nih").all()
+        assert (tab.site == "site-c").all()
         sub = tab[(tab.label == "Cardiomegaly") & (tab.stratum == "sex")]
         assert sub.n_positive.sum() == 2
 
@@ -312,6 +312,6 @@ class TestNoFindingDerivation:
         df = make_cohort().drop(columns=["No Finding"])
         report = validate_primary_cohort(
             df, labels, observation_labels=labels + ["Atelectasis"],
-            expected_site="nih", expected_config_hash=HASH, strict=False,
+            expected_site="site-c", expected_config_hash=HASH, strict=False,
         )
         assert "labels.no_finding_derivation" not in {v.check for v in report.violations}

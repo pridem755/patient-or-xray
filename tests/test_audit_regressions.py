@@ -114,38 +114,38 @@ class TestNoFindingSemanticsArePinned:
     """
 
     def _schema(self, cfg):
-        return [cfg.harmonisation("chexpert").get(x, x)
-                for x in cfg.observation_schema("chexpert")]
+        return [cfg.harmonisation("mimic-cxr").get(x, x)
+                for x in cfg.observation_schema("mimic-cxr")]
 
     def test_an_unmentioned_row_is_normal_by_design(self, cfg):
         row = dict.fromkeys(self._schema(cfg), np.nan)
-        out = _derive_no_finding(pd.DataFrame([row]), cfg, "chexpert")
+        out = _derive_no_finding(pd.DataFrame([row]), cfg, "mimic-cxr")
         assert out["No Finding"].iloc[0] == 1.0
 
     def test_an_explicitly_negative_row_is_normal(self, cfg):
         row = dict.fromkeys(self._schema(cfg), 0.0)
-        out = _derive_no_finding(pd.DataFrame([row]), cfg, "chexpert")
+        out = _derive_no_finding(pd.DataFrame([row]), cfg, "mimic-cxr")
         assert out["No Finding"].iloc[0] == 1.0
 
     def test_any_positive_pathology_blocks_no_finding(self, cfg):
         row = dict.fromkeys(self._schema(cfg), np.nan) | {"Edema": 1.0}
-        out = _derive_no_finding(pd.DataFrame([row]), cfg, "chexpert")
+        out = _derive_no_finding(pd.DataFrame([row]), cfg, "mimic-cxr")
         assert out["No Finding"].iloc[0] == 0.0
 
     def test_an_unmodelled_pathology_still_blocks_no_finding(self, cfg):
         """Derivation spans the full observation schema, not the analysis subset."""
         row = dict.fromkeys(self._schema(cfg), np.nan) | {"Fracture": 1.0}
-        out = _derive_no_finding(pd.DataFrame([row]), cfg, "chexpert")
+        out = _derive_no_finding(pd.DataFrame([row]), cfg, "mimic-cxr")
         assert out["No Finding"].iloc[0] == 0.0
 
     def test_equipment_alone_does_not_make_a_radiograph_abnormal(self, cfg):
         row = dict.fromkeys(self._schema(cfg), np.nan) | {"Support Devices": 1.0}
-        out = _derive_no_finding(pd.DataFrame([row]), cfg, "chexpert")
+        out = _derive_no_finding(pd.DataFrame([row]), cfg, "mimic-cxr")
         assert out["No Finding"].iloc[0] == 1.0
 
     def test_an_uncertain_pathology_does_not_count_as_positive(self, cfg):
         row = dict.fromkeys(self._schema(cfg), np.nan) | {"Edema": -1.0}
-        out = _derive_no_finding(pd.DataFrame([row]), cfg, "chexpert")
+        out = _derive_no_finding(pd.DataFrame([row]), cfg, "mimic-cxr")
         assert out["No Finding"].iloc[0] == 1.0
 
 

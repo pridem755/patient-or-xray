@@ -673,9 +673,9 @@ def validate_primary_cohort(
     >>> report = validate_primary_cohort(  # doctest: +SKIP
     ...     df,
     ...     analysis_labels=cfg.analysis_labels,
-    ...     observation_labels=cfg.observation_schema("nih"),
-    ...     artifact="cohort_nih",
-    ...     expected_site="nih",
+    ...     observation_labels=cfg.observation_schema("mimic-cxr"),
+    ...     artifact="cohort_mimic-cxr",
+    ...     expected_site="mimic-cxr",
     ...     expected_config_hash=cfg.config_hash,
     ... )
     >>> print(report.summary())  # doctest: +SKIP

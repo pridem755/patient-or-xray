@@ -59,10 +59,11 @@ class TestRealConfig:
             schema = cfg.observation_schema(site)
             assert len(schema) > len(cfg.analysis_labels)
 
-    def test_nih_harmonisation_maps_effusion(self):
+    def test_the_only_site_needs_no_renaming(self):
+        """MIMIC's vocabulary already uses the analysis label names."""
         cfg = load_config(REAL)
-        assert cfg.harmonisation("nih")["Effusion"] == "Pleural Effusion"
         assert cfg.harmonisation("mimic-cxr") == {}
+        assert set(cfg.analysis_labels) <= set(cfg.observation_schema("mimic-cxr"))
 
     def test_age_bins_align_with_cohort_age_min(self):
         cfg = load_config(REAL)
@@ -110,14 +111,15 @@ class TestValidation:
         with pytest.raises(ConfigError, match="duplicates"):
             load_config(write(tmp_path, raw))
 
-    def test_label_unreachable_from_a_site_rejected(self, tmp_path, raw):
-        """A label no site schema can supply is a silent-empty-column trap."""
-        raw["labels"]["analysis"].append("Fracture")  # absent from nih14
+    def test_label_unreachable_from_the_site_rejected(self, tmp_path, raw):
+        """A label the schema cannot supply is a silent-empty-column trap."""
+        raw["labels"]["analysis"].append("Emphysema")  # absent from chexpert14
         with pytest.raises(ConfigError, match="cannot supply analysis label"):
             load_config(write(tmp_path, raw))
 
-    def test_removing_nih_harmonisation_rejected(self, tmp_path, raw):
-        raw["labels"]["harmonisation"]["nih14"] = {}
+    def test_renaming_a_needed_source_label_away_is_rejected(self, tmp_path, raw):
+        """Harmonisation that renames a label out of reach must not pass silently."""
+        raw["labels"]["harmonisation"]["chexpert14"] = {"Pleural Effusion": "Effusion"}
         with pytest.raises(ConfigError, match="Pleural Effusion"):
             load_config(write(tmp_path, raw))
 
@@ -186,13 +188,14 @@ class TestPathsAndNaming:
     def test_artifact_name_is_hash_stamped(self):
         """Scores depend on the model, so they carry the model-scoped stamp."""
         cfg = load_config(REAL)
-        name = cfg.artifact_name("scores", source="mimic-cxr", site="nih", seed=1)
-        assert name == f"scores_mimic-cxr_nih_seed1_{cfg.model_hash}.parquet"
+        name = cfg.artifact_name("scores", source="mimic-cxr", site="mimic-cxr", seed=1)
+        assert name == f"scores_mimic-cxr_mimic-cxr_seed1_{cfg.model_hash}.parquet"
 
     def test_artifact_name_minimal_form(self):
         """Cohorts carry the cohort-scoped stamp, so tuning the model leaves them valid."""
         cfg = load_config(REAL)
-        assert cfg.artifact_name("cohort", site="nih") == f"cohort_nih_{cfg.cohort_hash}.parquet"
+        assert (cfg.artifact_name("cohort", site="mimic-cxr")
+                == f"cohort_mimic-cxr_{cfg.cohort_hash}.parquet")
 
 
 class TestFreeze:
@@ -226,7 +229,8 @@ class TestNewValidations:
 
     def test_inferential_site_without_its_own_model_rejected(self, tmp_path, raw):
         """A site cannot carry within-site claims without training its own model."""
-        raw["model"]["training_sites"] = ["mimic-cxr"]
+        raw["sites"]["other"] = dict(raw["sites"]["mimic-cxr"])
+        raw["analysis"]["inferential_sites"] = ["mimic-cxr", "other"]
         with pytest.raises(ConfigError, match="not in model.training_sites"):
             load_config(write(tmp_path, raw))
 
@@ -289,9 +293,9 @@ class TestScopedHashes:
 
     def test_artifact_names_carry_the_right_scope(self, tmp_path, raw):
         cfg = load_config(write(tmp_path / "a", raw))
-        assert cfg.cohort_hash in cfg.artifact_name("cohort", site="nih")
+        assert cfg.cohort_hash in cfg.artifact_name("cohort", site="mimic-cxr")
         assert cfg.split_hash in cfg.artifact_name("folds")
-        assert cfg.model_hash in cfg.artifact_name("oof", site="nih")
+        assert cfg.model_hash in cfg.artifact_name("oof", site="mimic-cxr")
 
     def test_explicit_scope_overrides_the_mapping(self, tmp_path, raw):
         cfg = load_config(write(tmp_path / "a", raw))

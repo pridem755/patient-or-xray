@@ -302,7 +302,7 @@ class TestCheckpointProvenance:
         from pxr.model.train import CheckpointProvenance
 
         base = dict(
-            site="chexpert", fold=0,
+            site="site-b", fold=0,
             split_fingerprint="aaaaaaaaaaaaaaaa",
             membership_fingerprint="bbbbbbbbbbbbbbbb",
             labels=list(LABELS), architecture="densenet121",

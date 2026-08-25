@@ -38,7 +38,7 @@ class TestIdentifierMapping:
     """The mapping must be one-to-one, or the cache is scientifically useless."""
 
     def test_chexpert_identifiers_collide_on_the_filename_alone(self, tmp_path):
-        """Every CheXpert image is named view1_frontal: depth 1 collapses the cohort."""
+        """When every image shares a filename, depth 1 collapses the cohort."""
         cohort = [f"train/patient{i:05d}/study1/view1_frontal.jpg" for i in range(5)]
         write_zip(tmp_path / "a.zip", [f"train_patient{i:05d}_study1_view1_frontal.png"
                                        for i in range(5)])

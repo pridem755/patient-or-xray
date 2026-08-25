@@ -230,7 +230,7 @@ class TestTierAssignment:
         table = self._table({"Edema": {"a": True, "b": False}})
         tiers = assign_tiers(table, ["Edema"])
         assert tiers.iloc[0].tier == "exploratory"
-        assert "1/2 sites" in tiers.iloc[0].reason
+        assert "1/2 cells" in tiers.iloc[0].reason
 
     def test_no_power_anywhere_is_descriptive(self):
         table = self._table({"Pneumonia": {"a": False, "b": False}})
@@ -269,26 +269,26 @@ class TestInferentialSites:
         ])
 
     def test_descriptive_site_does_not_gate(self):
-        table = self._table({"Cardiomegaly": {"mimic-cxr": True, "chexpert": True,
-                                              "nih": False}})
+        table = self._table({"Cardiomegaly": {"mimic-cxr": True, "site-b": True,
+                                              "site-c": False}})
         without = assign_tiers(table, ["Cardiomegaly"])
         with_gate = assign_tiers(table, ["Cardiomegaly"],
-                                 inferential_sites=["mimic-cxr", "chexpert"])
-        assert without.iloc[0].tier == "exploratory"      # NIH drags it down
+                                 inferential_sites=["mimic-cxr", "site-b"])
+        assert without.iloc[0].tier == "exploratory"      # the ungated site drags it down
         assert with_gate.iloc[0].tier == "primary"        # gated on the two that count
 
     def test_excluded_site_cells_are_still_reported(self):
-        table = self._table({"Cardiomegaly": {"mimic-cxr": True, "chexpert": True,
-                                              "nih": False}})
+        table = self._table({"Cardiomegaly": {"mimic-cxr": True, "site-b": True,
+                                              "site-c": False}})
         tiers = assign_tiers(table, ["Cardiomegaly"],
-                             inferential_sites=["mimic-cxr", "chexpert"])
+                             inferential_sites=["mimic-cxr", "site-b"])
         assert tiers.iloc[0].n_cells == 3          # all cells counted
         assert tiers.iloc[0].n_gating_cells == 2   # only two decided the tier
 
     def test_failure_at_an_inferential_site_still_demotes(self):
-        table = self._table({"Edema": {"mimic-cxr": False, "chexpert": True,
-                                       "nih": True}})
-        tiers = assign_tiers(table, ["Edema"], inferential_sites=["mimic-cxr", "chexpert"])
+        table = self._table({"Edema": {"mimic-cxr": False, "site-b": True,
+                                       "site-c": True}})
+        tiers = assign_tiers(table, ["Edema"], inferential_sites=["mimic-cxr", "site-b"])
         assert tiers.iloc[0].tier == "exploratory"
 
     def test_unknown_inferential_site_raises(self):
@@ -336,9 +336,9 @@ class TestLadderRespectsInferentialSites:
     def _cohorts(self):
         """Two rich sites and one thin one, all with the same labels."""
         rich_a = make_cohort("mimic-cxr", 30000, seed=1)
-        rich_b = make_cohort("chexpert", 30000, seed=2)
-        thin = make_cohort("nih", 300, seed=3)
-        return {"mimic-cxr": rich_a, "chexpert": rich_b, "nih": thin}
+        rich_b = make_cohort("site-b", 30000, seed=2)
+        thin = make_cohort("site-c", 300, seed=3)
+        return {"mimic-cxr": rich_a, "site-b": rich_b, "site-c": thin}
 
     def test_thin_site_demotes_everything_when_not_excluded(self):
         _, applied = apply_coarsening_ladder(
@@ -349,7 +349,7 @@ class TestLadderRespectsInferentialSites:
     def test_thin_site_does_not_demote_when_descriptive(self):
         _, applied = apply_coarsening_ladder(
             self._cohorts(), ["Cardiomegaly"], self.LADDER,
-            inferential_sites=["mimic-cxr", "chexpert"], replicates=400, seed=0,
+            inferential_sites=["mimic-cxr", "site-b"], replicates=400, seed=0,
         )
         assert applied["Cardiomegaly"] == "none"
 
@@ -358,7 +358,7 @@ class TestLadderRespectsInferentialSites:
         cohorts["mimic-cxr"] = make_cohort("mimic-cxr", 300, seed=4)   # now thin too
         _, applied = apply_coarsening_ladder(
             cohorts, ["Cardiomegaly"], self.LADDER,
-            inferential_sites=["mimic-cxr", "chexpert"], replicates=400, seed=0,
+            inferential_sites=["mimic-cxr", "site-b"], replicates=400, seed=0,
         )
         assert applied["Cardiomegaly"] == "demote_label_to_exploratory"
 

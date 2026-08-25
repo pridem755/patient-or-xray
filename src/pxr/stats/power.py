@@ -426,9 +426,9 @@ def apply_coarsening_ladder(
     ``report_descriptively_only``
         Report counts and rates without inferential claims.
 
-    ``inferential_sites`` restricts which sites can trigger a rung: a site retained
-    for description must not demote a label that is powered where the inferential
-    claims are made.
+    ``inferential_sites`` restricts which cells can trigger a rung, and raises if the
+    table contains none of them. With MIMIC-CXR as the only site this is a guard
+    against a table assembled from the wrong cohort rather than a filter.
 
     The ladder is shorter than it was. Under the previous design it also pooled age
     bands, because the comparison ran inside demographic x view cells that could be
@@ -490,16 +490,14 @@ def assign_tiers(
     *,
     secondary_lane: list[str] | None = None,
     inferential_sites: list[str] | None = None,
-    require_all_sites: bool = True,
 ) -> pd.DataFrame:
     """Assign each label to primary, exploratory, or descriptive.
 
     ``primary``
-        Every cell powered (or, with ``require_all_sites=False``, powered at a
-        majority of sites). Enters the Holm-corrected family.
+        Every cell powered. Enters the Holm-corrected family.
     ``exploratory``
-        Powered somewhere but not everywhere. Benjamini-Hochberg corrected, and
-        reported as exploratory.
+        Some but not all cells powered. Benjamini-Hochberg corrected, and reported
+        as exploratory.
     ``descriptive``
         No powered cells. Counts and rates only, no inferential claim.
 
@@ -507,13 +505,10 @@ def assign_tiers(
     their error semantics invert, so they cannot sit in a corrected family beside
     disease labels.
 
-    ``inferential_sites`` restricts the tier decision to the sites that carry the
-    study's inferential claims. A site retained for external validation and for the
-    acquisition-coupling contrast - rather than for its own subgroup comparisons -
-    must not be able to demote a label that is well powered everywhere else. Cells
-    from excluded sites are still evaluated and reported; they simply do not gate.
-    Which sites are inferential is a pre-specified design choice, declared before
-    results are seen, not a reaction to the tier table.
+    ``inferential_sites`` restricts the tier decision to the sites carrying the
+    study's inferential claims, and raises if none of them appear. The study runs on
+    MIMIC-CXR alone, so this is now a guard rather than a filter: it fails loudly if
+    a table is ever assembled from something other than the inferential cohort.
 
     Returns
     -------
@@ -536,20 +531,19 @@ def assign_tiers(
         cells = gating[gating["label"] == label]
         all_cells = table[table["label"] == label]
         if cells.empty:
-            rows.append({"label": label, "n_cells": 0, "n_powered": 0, "sites_powered": 0,
-                         "worst_mde": float("nan"), "median_mde": float("nan"),
-                         "tier": "descriptive", "reason": "no cells"})
+            rows.append({"label": label, "n_cells": 0, "n_gating_cells": 0,
+                         "n_powered": 0, "worst_mde": float("nan"),
+                         "median_mde": float("nan"), "tier": "descriptive",
+                         "reason": "no cells"})
             continue
 
         powered = cells["powered"]
-        sites = cells["site"].nunique()
-        sites_ok = cells.groupby("site")["powered"].all().sum()
 
         if powered.all():
             tier, reason = "primary", "all cells powered"
         elif powered.any():
-            tier = "primary" if (not require_all_sites and sites_ok > sites / 2) else "exploratory"
-            reason = f"powered at {int(sites_ok)}/{sites} sites"
+            tier = "exploratory"
+            reason = f"powered in {int(powered.sum())}/{len(powered)} cells"
         else:
             tier, reason = "descriptive", "no powered cells"
 
@@ -561,7 +555,6 @@ def assign_tiers(
             "n_cells": len(all_cells),
             "n_gating_cells": len(cells),
             "n_powered": int(powered.sum()),
-            "sites_powered": int(sites_ok),
             "worst_mde": float(cells["mde"].max(skipna=True)),
             "median_mde": float(cells["mde"].median(skipna=True)),
             "tier": tier,

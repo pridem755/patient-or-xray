@@ -1,6 +1,6 @@
 # Patient or X-Ray?
 
-## Disentangling Demographic and Acquisition-Associated Reliability Disparities in Chest X-Ray AI Across Institutions
+## Acquisition-Associated Reliability Disparities in Chest X-Ray AI Using MIMIC-CXR
 
 `patient-or-xray` is a reproducible machine-learning research pipeline for studying whether chest X-ray AI models exhibit different missed-diagnosis reliability across **AP and PA radiographic acquisition conditions**, and whether those differences persist after accounting for measured differences in patient age and sex.
 
@@ -8,7 +8,9 @@ The project is designed around a simple question:
 
 > **Among patients who have a disease, is that disease missed more often by the model when the chest radiograph was acquired AP rather than PA—and does that difference remain after making the two groups comparable on measured age and sex?**
 
-The study is being developed as a multi-institutional chest X-ray reliability and fairness analysis, with **MIMIC-CXR** and **CheXpert** serving as independently trained inferential institutions and **NIH ChestX-ray14** serving as a descriptive contrast site according to the frozen study configuration.
+The study uses **MIMIC-CXR alone**. It is a single-institution analysis: strong internally, and explicitly not a claim about how the finding transports elsewhere.
+
+An earlier design carried a second independently trained inferential dataset and a third for descriptive contrast. That arm was withdrawn before any acquisition result was examined, because its models did not discriminate well enough to carry a reliability comparison. See [Why one institution](#why-one-institution).
 
 ---
 
@@ -39,7 +41,7 @@ The primary outcome is the **false-negative rate (FNR)** among patients who trul
 
 The first stage of the analysis measures the raw AP–PA reliability disparity. A positive difference means that disease is missed more frequently on AP radiographs than on PA radiographs.
 
-The second stage directly standardizes AP and PA to a common **age-band × sex distribution within each institution**. Age and sex therefore serve as adjustment variables in the primary analysis; they are not themselves the primary fairness outcomes.
+The second stage directly standardizes AP and PA to a common **age-band × sex distribution within the cohort**. Age and sex therefore serve as adjustment variables in the primary analysis; they are not themselves the primary fairness outcomes.
 
 The final decomposition asks how much demographic standardization changes the observed acquisition disparity.
 
@@ -99,28 +101,23 @@ Results are therefore described as **acquisition-associated**, not acquisition-c
 
 ---
 
-## Institutional Design
+## Why One Institution
 
-The analysis is performed independently across institutions rather than pooling all images into a single model.
+The study trains and evaluates on MIMIC-CXR only.
 
-The primary inferential institutions are:
+The design originally carried a second independently trained inferential dataset, CheXpert, and a third, NIH ChestX-ray14, retained for descriptive contrast. The CheXpert arm was withdrawn **before any acquisition result was examined**: its five independently trained fold models reached validation macro-AUROC of roughly **0.51–0.52**, so their predictions could not support a false-negative-rate comparison of any kind.
 
-* **MIMIC-CXR**
-* **CheXpert**
+The cause was investigated and **not established**. The shared training and evaluation code was exercised end to end on data with known signal and learned it, so no defect in that code accounts for the outcome, and no claim is made here that the CheXpert dataset is at fault. The defensible statement is narrow and sufficient: those models did not discriminate, and a model that does not discriminate cannot carry this study's estimand. The descriptive site was dropped alongside it, since a contrast site exists to be contrasted against a replication that no longer happens.
 
-Each institution receives its own training and evaluation pipeline.
+The withdrawal was driven by **model validity, not by the MIMIC result**, which had not been looked at when the decision was taken.
 
-NIH ChestX-ray14 is retained as a descriptive contrast site under the current study design and does not determine whether an outcome qualifies for the primary inferential tier.
-
-This design allows the study to ask whether an acquisition-associated reliability pattern is reproduced across independently trained institutional models while recognizing that hospitals differ in patient populations, clinical acuity, AP utilization, imaging equipment, portable imaging practices, and workflow.
-
-Replication therefore does not require numerically identical effects across institutions.
+**What this costs.** The study loses external replication. Any pattern found here is a property of these models on this institution's data, and nothing in this design establishes that it transports to another hospital, scanner fleet, or labelling pipeline. That is recorded as a limitation rather than worked around; fold-to-fold agreement within MIMIC-CXR is not offered as a substitute, because five folds of one cohort share population, equipment, labelling and workflow.
 
 ---
 
 ## Data and Label Handling
 
-The pipeline harmonizes chest X-ray data across institutions while preserving site-specific provenance.
+The pipeline builds the MIMIC-CXR analysis cohort while preserving full provenance.
 
 Dataset processing includes:
 
@@ -205,7 +202,7 @@ Scientific decisions that affect the experiment are intended to originate from t
 
 This includes items such as:
 
-* institutions and inferential roles;
+* the site and its inferential role;
 * disease labels;
 * acquisition exposure and ordering;
 * demographic adjustment strata;
@@ -229,7 +226,7 @@ Cross-module consistency tests protect key configuration assumptions, including 
 
 ## Model Training
 
-Models are trained independently for the configured training institutions using patient-level folds.
+Models are trained on MIMIC-CXR using patient-level folds.
 
 Model selection is based on prespecified predictive performance rather than the fairness/reliability outcome being investigated.
 
@@ -293,7 +290,7 @@ The primary analysis proceeds in three stages.
 
 First, the model's false-negative reliability is evaluated separately for disease-positive AP and PA patients.
 
-Second, AP and PA are standardized to the same measured age-band × sex composition within each institution.
+Second, AP and PA are standardized to the same measured age-band × sex composition.
 
 Third, the analysis measures how much that demographic standardization changes the observed acquisition disparity.
 
@@ -312,17 +309,11 @@ Bootstrap replicates with excessive instability can invalidate demographic inter
 
 ---
 
-## Replication Across Institutions
+## No Replication Stage
 
-Replication concerns whether independently trained institutional models provide consistent evidence of an acquisition-associated reliability disparity.
+The design carried a third stage: repeat the whole sequence at a second independently trained institution and ask whether the direction and presence of the disparity agreed. That stage is gone with the second institution, and **nothing replaces it**.
 
-Replication is **not defined simply by matching effect signs**.
-
-Two tiny and statistically unsupported effects pointing in the same direction are not sufficient evidence of replication.
-
-The analysis instead considers the prespecified evidence supporting the disparity at each inferential institution.
-
-The degree to which demographic standardization changes the disparity may differ across hospitals without automatically constituting replication failure.
+Fold-to-fold agreement within MIMIC-CXR is not a substitute. Five folds of one cohort share population, equipment, labelling and workflow, so their agreement measures estimation stability, not transportability. No quantity computed in this study is described as replication.
 
 ---
 
@@ -538,9 +529,7 @@ Most importantly, AP versus PA is not randomized. Acquisition view can encode cl
 
 FNR is also threshold-dependent, making calibration and operating-point selection important components of the experimental design.
 
-Dataset-specific label generation and reporting practices may differ across institutions despite harmonization, and differences between hospitals may reflect both model behavior and genuine differences in clinical populations and imaging workflows.
-
-Cross-institutional consistency should consequently be interpreted as replication of an **acquisition-associated reliability pattern**, not proof of a universal biological or causal mechanism.
+**The study has no external replication.** This is the single largest limitation. Findings describe these models on MIMIC-CXR, and nothing here establishes that they hold at another institution, on other equipment, or under a different labelling pipeline. Label generation in MIMIC-CXR is itself report-derived, so a missed finding may reflect the report as much as the radiograph.
 
 ---
 
@@ -550,7 +539,7 @@ The repository is currently in the **analysis regeneration and final validation 
 
 The major methodological refactor from a demographic-primary design to an acquisition-primary design was completed before interpreting results under the new estimand. The codebase has subsequently undergone dedicated QA focused on patient partition stability, checkpoint provenance, OOF integrity, demographic standardization, hierarchical interpretation, configuration consistency, statistical inference, and test coverage.
 
-The remaining objective is to regenerate the required downstream artifacts under the frozen and validated pipeline, verify real checkpoint provenance at runtime, and produce the final institutional analyses.
+The remaining objective is to regenerate the required downstream artifacts under the frozen and validated pipeline, verify real checkpoint provenance at runtime, and produce the final MIMIC-CXR analysis.
 
 ---
 
@@ -560,10 +549,10 @@ A formal citation will be added following publication.
 
 Until then, please cite the repository and project title when referring to this work:
 
-> **Is It the Patient or the X-Ray? Disentangling Demographic and Acquisition-Associated Reliability Disparities in Chest X-Ray AI Across Institutions.**
+> **Is It the Patient or the X-Ray? Acquisition-Associated Reliability Disparities in Chest X-Ray AI Using MIMIC-CXR.**
 
 ---
 
 ## License
 
-Add the project's chosen software and research-data licensing information here before public release. Dataset access remains subject to the individual licenses, data-use agreements, and credentialing requirements of MIMIC-CXR, CheXpert, NIH ChestX-ray14, and their respective providers.
+Add the project's chosen software and research-data licensing information here before public release. Dataset access remains subject to the licence, data-use agreement, and credentialing requirements of MIMIC-CXR and PhysioNet.

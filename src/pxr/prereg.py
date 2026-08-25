@@ -154,29 +154,32 @@ primary claim.
 
 ## 2. Design
 
-**Primary.** Train and evaluate within each institution independently, then ask
-whether the acquisition–reliability relationship appears at both.
+**Primary.** Train and evaluate within MIMIC-CXR using patient-level cross-validation,
+then ask whether model reliability differs between AP and PA acquisitions and how much
+of that difference measured age and sex account for.
 
-**What replication means here.** The claim is a consistent *direction and presence* of
-the AP–PA disparity across independently trained institutional models — not an
-identical ΔGap. Hospitals differ in AP practice, case mix, acuity and portable
-imaging, so the degree of demographic attenuation is expected to vary. Divergence in
-that degree is informative heterogeneity and is reported as such; it is not an
-automatic replication failure.
+**Inferential site.** {', '.join(cfg.analysis['inferential_sites'])} — the study's only site.
 
-**Secondary.** Apply each institution's models to the other, and to NIH. Transport
-changes patient population, equipment and labelling simultaneously, so it is
-descriptive.
+**Why one institution.** The design originally carried a second independently trained
+inferential site, CheXpert, and a third dataset retained for descriptive contrast. The
+CheXpert arm was withdrawn before any acquisition result was examined: its five
+independently trained fold models reached validation macro-AUROC of roughly 0.51–0.52,
+so their predictions could not support a reliability comparison of any kind. The cause
+was investigated and **not** established — the shared training and evaluation code was
+exercised on data with known signal and learned it, so no defect in that code accounts
+for it, and no claim is made here that the CheXpert dataset is at fault. What can be
+stated is narrow and sufficient: those models did not discriminate, and a model that
+does not discriminate cannot carry a false-negative-rate comparison. The descriptive
+site was dropped with it, because a contrast site exists to be contrasted against a
+replication that no longer happens.
 
-**Inferential sites.** {', '.join(cfg.analysis['inferential_sites'])}
-**Descriptive sites.** {', '.join(cfg.analysis['descriptive_sites'])}
+The withdrawal was driven by **model validity, not by the MIMIC result**, which had not
+been looked at when the decision was taken.
 
-NIH is retained for contrast rather than replication: its acquisition–age coupling is
-nearly flat, so it is the site where acquisition composition varies least with who the
-patient is. It contributes description only.
-
-NIH **does not decide which labels are confirmatory**: a site kept for contrast must
-not demote a label that is powered where the inferential claims are made.
+**What this costs.** The study loses external replication. A pattern found here is a
+property of these models on this institution's data, and nothing in this design
+establishes that it transports. That is a limitation of the evidence, recorded as such
+in section 8, not a gap to be filled by re-describing a single site as if it were two.
 
 ### 2.1 Cohorts
 
@@ -276,12 +279,15 @@ Independence is concluded only when the entire interval falls within
 shows that a shift was not detected, which is compatible with a substantial one the
 study lacked power to find; those are reported as **inconclusive**, a distinct finding.
 
-### 3.3 Stage three — replication
+### 3.3 No replication stage
 
-The whole sequence is repeated independently at each inferential site. Agreement in
-the *direction and presence* of the disparity is the claim; the magnitude of
-demographic attenuation may legitimately differ between institutions, and that
-difference is reported rather than treated as failure.
+The design carried a third stage: repeat the whole sequence at a second independently
+trained institution and ask whether the direction and presence of the disparity agreed.
+That stage is gone with the second institution, and nothing replaces it. Fold-to-fold
+agreement within MIMIC-CXR is **not** a substitute — five folds of one cohort share
+population, equipment, labelling and workflow, so their agreement measures estimation
+stability, not transportability. No quantity computed in this study is described as
+replication, and none is offered as a substitute for it.
 
 ### 3.4 What standardisation cannot establish
 
@@ -396,7 +402,7 @@ the test is pre-specified on the quantity the family corrects.
 **Multiplicity.** {cfg.analysis['multiple_comparisons']['primary_family']} across the
 primary family, applied
 {cfg.analysis['multiple_comparisons']['primary_family_scope'].replace('_', ' ')} —
-each institution is its own confirmatory family, because the design asks whether the
+the institution's primary labels form one confirmatory family, because the design asks whether the
 disparity appears at both rather than at either.
 {cfg.analysis['multiple_comparisons']['exploratory_family']} across the exploratory
 family, reported separately and as exploratory.
@@ -416,7 +422,6 @@ Retained but not primary, and not corrected within the primary family:
 - demographic false-negative gaps by sex and age, the previous design's endpoint
 - demographic × view interaction models
 - calibration by acquisition view
-- cross-site transport
 
 ---
 
