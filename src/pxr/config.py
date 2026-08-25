@@ -536,9 +536,11 @@ def load_config(path: str | Path = "config/study_config.yaml") -> Config:
 
     Examples
     --------
-    >>> cfg = load_config()
-    >>> cfg.config_hash
-    'a1b2c3d4e5f6'
+    >>> cfg = load_config("config/study_config.yaml")
+    >>> len(cfg.config_hash) == 12 and cfg.config_hash.isalnum()
+    True
+    >>> cfg.exposure_levels          # reference first, so the gap is FNR_AP - FNR_PA
+    ('PA', 'AP')
     """
     path = Path(path)
     if not path.exists():

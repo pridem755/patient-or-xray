@@ -1,43 +1,569 @@
-# patient-or-xray
+# Patient or X-Ray?
 
-Code for **"Is It the Patient or the X-Ray? Disentangling Demographic and
-Acquisition-Driven Bias in Chest X-Ray AI Across Three Institutions."**
+## Disentangling Demographic and Acquisition-Associated Reliability Disparities in Chest X-Ray AI Across Institutions
 
-Status: **scaffolding** — module implementations are added incrementally.
+`patient-or-xray` is a reproducible machine-learning research pipeline for studying whether chest X-ray AI models exhibit different missed-diagnosis reliability across **AP and PA radiographic acquisition conditions**, and whether those differences persist after accounting for measured differences in patient age and sex.
 
-## What this is
+The project is designed around a simple question:
 
-A three-institution study (MIMIC-CXR, CheXpert, NIH ChestX-ray14) of whether
-radiograph acquisition pathway (AP vs PA view) amplifies, attenuates, or operates
-independently of demographic performance disparities in chest X-ray classifiers.
+> **Among patients who have a disease, is that disease missed more often by the model when the chest radiograph was acquired AP rather than PA—and does that difference remain after making the two groups comparable on measured age and sex?**
 
-Demographic scope: age, sex, site. (Race is pre-declared future work.)
+The study is being developed as a multi-institutional chest X-ray reliability and fairness analysis, with **MIMIC-CXR** and **CheXpert** serving as independently trained inferential institutions and **NIH ChestX-ray14** serving as a descriptive contrast site according to the frozen study configuration.
 
-## Layout
+---
 
-| Path | Contents |
-|------|----------|
-| `config/` | `study_config.yaml` — every constant; `frozen/` holds hash-stamped copies |
-| `prereg/` | locked analysis plan, git-tagged before any test-set analysis |
-| `src/pxr/` | all logic: `data/`, `model/`, `stats/`, `viz/` |
-| `notebooks/` | thin orchestrators (00–12); import from `pxr`, no logic |
-| `tests/` | pytest — statistical functions vs synthetic ground truth, schema contracts |
-| `docs/` | project implementation plan |
+## Research Motivation
 
-Data never lives in this repo. Raw archives, cohorts, image caches, model
-checkpoints, and score files live in Google Drive (see the implementation plan).
+Chest X-ray AI performance is usually summarized across an entire dataset. Aggregate performance, however, can conceal systematic differences in reliability across the conditions under which images are acquired.
 
-## Use in Colab
+AP and PA chest radiographs are not interchangeable clinical populations. AP imaging is disproportionately associated with patients who cannot undergo conventional upright PA imaging, including patients who are acutely unwell, less mobile, receiving intensive care, or undergoing portable bedside imaging.
 
-```python
-!git clone https://github.com/<user>/patient-or-xray.git /content/pxr-repo
-%pip install -q -e /content/pxr-repo
-%load_ext autoreload
-%autoreload 2
+If a model misses disease more frequently on AP radiographs, its errors may therefore become concentrated within a clinically important patient population.
+
+At the same time, AP and PA populations differ in patient characteristics. AP patients may, for example, have a different age or sex distribution from PA patients. A raw AP–PA performance difference could therefore partly reflect differences in who receives each acquisition type rather than acquisition-associated differences alone.
+
+This project separates those questions.
+
+First, it asks whether model missed-diagnosis reliability differs between AP and PA radiographs. It then asks how much that disparity changes when AP and PA patients are compared under the same measured age-and-sex composition.
+
+---
+
+## Study Design
+
+The primary exposure is **radiographic acquisition view**:
+
+* **PA** is the reference acquisition condition.
+* **AP** is the exposed acquisition condition.
+
+The primary outcome is the **false-negative rate (FNR)** among patients who truly have each disease.
+
+The first stage of the analysis measures the raw AP–PA reliability disparity. A positive difference means that disease is missed more frequently on AP radiographs than on PA radiographs.
+
+The second stage directly standardizes AP and PA to a common **age-band × sex distribution within each institution**. Age and sex therefore serve as adjustment variables in the primary analysis; they are not themselves the primary fairness outcomes.
+
+The final decomposition asks how much demographic standardization changes the observed acquisition disparity.
+
+This produces three conceptually distinct quantities:
+
+**Raw acquisition disparity.**
+How different is missed-diagnosis reliability between AP and PA patients as they actually occur in the dataset?
+
+**Demographically standardized acquisition disparity.**
+How different would AP and PA reliability appear if both groups had the same measured age-and-sex composition?
+
+**Change after standardization.**
+How much of the observed acquisition disparity is attenuated, unchanged, or masked after accounting for measured demographic composition?
+
+The analysis deliberately preserves these as separate questions.
+
+---
+
+## Interpreting the Results
+
+Interpretation is hierarchical.
+
+The study first determines whether there is evidence of a meaningful AP–PA reliability disparity. Only after that question is evaluated does it interpret what demographic standardization does to the disparity.
+
+The standardized analysis can lead to four broad interpretations:
+
+| Result                       | Interpretation                                                                                             |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Disparity becomes smaller    | **Demographic attenuation** — measured age and sex composition account for part of the observed difference |
+| Disparity changes negligibly | **Demographically robust** — measured age and sex do not materially account for the observed difference    |
+| Disparity becomes larger     | **Demographic masking** — measured demographic composition concealed part of the disparity                 |
+| Evidence is too uncertain    | **Inconclusive**                                                                                           |
+
+A crucial rule is that **demographic robustness does not establish the existence of an acquisition disparity**.
+
+If AP and PA have essentially the same reliability before standardization, and standardization changes essentially nothing, the conclusion is that no meaningful acquisition disparity was detected—not that a disparity was found and proved demographically robust.
+
+The implementation enforces this hierarchy in the primary reporting pathway.
+
+---
+
+## What the Study Can—and Cannot—Claim
+
+This is an observational study.
+
+AP acquisition is associated with factors that are not completely captured by age and sex, including clinical acuity, mobility, intensive-care status, portable imaging, supine positioning, equipment, image quality, tubes and devices, and care setting.
+
+Consequently, a disparity that persists after demographic standardization **does not demonstrate that AP projection itself causes model error**.
+
+The intended interpretation is:
+
+> **Model reliability differs across acquisition conditions beyond what measured age and sex explain.**
+
+Results are therefore described as **acquisition-associated**, not acquisition-caused.
+
+**Confounding by indication is a central limitation of the study rather than a problem that demographic standardization is claimed to eliminate.**
+
+---
+
+## Institutional Design
+
+The analysis is performed independently across institutions rather than pooling all images into a single model.
+
+The primary inferential institutions are:
+
+* **MIMIC-CXR**
+* **CheXpert**
+
+Each institution receives its own training and evaluation pipeline.
+
+NIH ChestX-ray14 is retained as a descriptive contrast site under the current study design and does not determine whether an outcome qualifies for the primary inferential tier.
+
+This design allows the study to ask whether an acquisition-associated reliability pattern is reproduced across independently trained institutional models while recognizing that hospitals differ in patient populations, clinical acuity, AP utilization, imaging equipment, portable imaging practices, and workflow.
+
+Replication therefore does not require numerically identical effects across institutions.
+
+---
+
+## Data and Label Handling
+
+The pipeline harmonizes chest X-ray data across institutions while preserving site-specific provenance.
+
+Dataset processing includes:
+
+* source metadata and manifest validation;
+* stable patient identification;
+* image-to-patient alignment;
+* acquisition-view normalization;
+* demographic processing;
+* pathology-label harmonization;
+* uncertain-label handling;
+* patient eligibility filtering;
+* deterministic cohort construction; and
+* one-image-per-patient selection where specified by the study design.
+
+Uncertain pathology labels are **masked from the training loss rather than automatically imputed as negative**.
+
+`No Finding` follows the project's mention-based labeling semantics. An examination without a mentioned modeled or unmodeled pathology may be considered normal according to the dataset-specific derivation contract, while positive pathology evidence prevents assignment to `No Finding`. This behavior is explicitly regression-tested.
+
+Only supported AP and PA acquisition views enter the primary acquisition comparison.
+
+---
+
+## Preventing Patient Leakage
+
+Patient-level separation is a fundamental invariant of the project.
+
+Every out-of-fold prediction used downstream must come from a model that **did not train on that patient**.
+
+The project previously identified an important reproducibility failure in which fold assignment depended on dataframe row position. Rebuilding a cohort could therefore reorder rows and silently change patient fold membership despite using the same random seed.
+
+The splitting system was redesigned around **identity-stable assignment**.
+
+Patients are stabilized by identity before seeded randomization, and the repository records both the configured splitting procedure and the realized patient membership.
+
+Two fingerprints provide complementary guarantees:
+
+* `split_fingerprint` identifies the realized patient-to-fold mapping for a site.
+* `membership_fingerprint` identifies the realized train/validation/test roles for an individual fold.
+
+Regression tests verify that arbitrary dataframe row reordering does not change either assignment.
+
+---
+
+## Provenance and Artifact Integrity
+
+Research artifacts are not trusted simply because a file exists or because its filename contains a hash.
+
+The project distinguishes between **configuration hashes** and **realized-data fingerprints**.
+
+Configuration is tracked through progressively scoped hashes:
+
+* `cohort_hash`
+* `split_hash`
+* `model_hash`
+* `analysis_hash`
+
+These describe the configuration governing different stages of the experiment.
+
+They are intentionally different from realized split fingerprints.
+
+For example, `split_hash` identifies the settings used to construct a split, while `split_fingerprint` identifies the patients who actually occupied those folds.
+
+This distinction is important because identical settings do not, by themselves, prove identical patient membership.
+
+Model checkpoints carry provenance information sufficient to verify their compatibility with the current experiment, including relevant site, fold, cohort, split, membership, architecture, and label-order information.
+
+Checkpoint loading refuses incompatible provenance rather than silently accepting a stale model.
+
+Primary analysis artifacts likewise carry upstream provenance so results can be traced back through the experimental pipeline.
+
+---
+
+## Configuration as the Single Source of Truth
+
+The study is driven by:
+
+```text
+config/study_config.yaml
 ```
 
-## Reproducibility
+Scientific decisions that affect the experiment are intended to originate from this configuration rather than being independently redefined inside notebooks.
 
-Every artifact is stamped with a `config_hash` (first 12 hex of the SHA-256 of
-`config/study_config.yaml`). Milestone tags: `v0.9-cohorts`, `v1.0-prereg`,
-`v1.1-scores`, `v2.0-results-frozen`, `v2.1-camera-ready`.
+This includes items such as:
+
+* institutions and inferential roles;
+* disease labels;
+* acquisition exposure and ordering;
+* demographic adjustment strata;
+* age-band definitions;
+* positivity requirements;
+* power assumptions;
+* clinically meaningful effects;
+* equivalence margins;
+* confidence levels;
+* bootstrap settings;
+* calibration targets;
+* multiplicity procedures;
+* model settings;
+* fold construction;
+* seeds; and
+* augmentation policies.
+
+Cross-module consistency tests protect key configuration assumptions, including the AP/PA ordering and agreement between adjustment, standardization, and positivity strata.
+
+---
+
+## Model Training
+
+Models are trained independently for the configured training institutions using patient-level folds.
+
+Model selection is based on prespecified predictive performance rather than the fairness/reliability outcome being investigated.
+
+In particular:
+
+> **AP–PA reliability results are never used for model selection or early stopping.**
+
+This separation is important because selecting a model based on the disparity eventually being tested would contaminate the primary analysis.
+
+Training also enforces label masking, architecture and label-order consistency, patient separation, checkpoint provenance, and deterministic experimental structure where appropriate.
+
+Horizontal image flipping is prohibited because laterality and acquisition geometry are scientifically relevant to the study.
+
+---
+
+## Out-of-Fold Prediction
+
+Primary downstream analyses operate on pooled **out-of-fold predictions**.
+
+Each patient's prediction must come from the model corresponding to the fold in which that patient was held out.
+
+OOF assembly verifies patient coverage, uniqueness, fold consistency, and expected split provenance.
+
+The word "out-of-fold" is therefore treated as a property that must be demonstrated rather than merely a filename convention.
+
+---
+
+## Power and Analysis Tiers
+
+Power analysis follows the current acquisition-primary design.
+
+The relevant sample sizes are the numbers of disease-positive patients available in the AP and PA acquisition groups.
+
+The study does **not** power the primary analysis using demographic-by-view subcells from the earlier study design.
+
+Power determines whether an outcome has sufficient support for the prespecified AP–PA reliability comparison. Demographic positivity is evaluated separately because adequate power for an overall AP–PA comparison does not guarantee adequate support for age-and-sex standardization.
+
+Labels may therefore be assigned to primary, exploratory, or descriptive roles according to the frozen power rules.
+
+These tiers are established before primary model results are interpreted.
+
+---
+
+## Calibration and Operating Thresholds
+
+Calibration and operating-point selection occur after training and before primary analysis.
+
+Calibration decisions are based on appropriate validation data rather than held-out test outcomes.
+
+The primary analysis uses a **common operating decision rule across AP and PA**, preventing view-specific threshold selection from artificially creating or eliminating the disparity being measured.
+
+View-specific calibration, where examined, is treated as a sensitivity analysis because it can change the effective raw-score operating point for each acquisition group.
+
+Calibration and threshold artifacts are provenance-tracked and frozen before primary inference.
+
+---
+
+## Statistical Analysis
+
+The primary analysis proceeds in three stages.
+
+First, the model's false-negative reliability is evaluated separately for disease-positive AP and PA patients.
+
+Second, AP and PA are standardized to the same measured age-band × sex composition within each institution.
+
+Third, the analysis measures how much that demographic standardization changes the observed acquisition disparity.
+
+The statistical implementation includes:
+
+* positivity and support diagnostics;
+* direct demographic standardization;
+* patient-level paired bootstrap inference;
+* explicit handling of unusable bootstrap replicates;
+* prespecified equivalence margins;
+* confirmatory AP–PA hypothesis testing;
+* multiplicity correction; and
+* hierarchical interpretation of the demographic decomposition.
+
+Bootstrap replicates with excessive instability can invalidate demographic interpretation rather than silently disappearing from the analysis.
+
+---
+
+## Replication Across Institutions
+
+Replication concerns whether independently trained institutional models provide consistent evidence of an acquisition-associated reliability disparity.
+
+Replication is **not defined simply by matching effect signs**.
+
+Two tiny and statistically unsupported effects pointing in the same direction are not sufficient evidence of replication.
+
+The analysis instead considers the prespecified evidence supporting the disparity at each inferential institution.
+
+The degree to which demographic standardization changes the disparity may differ across hospitals without automatically constituting replication failure.
+
+---
+
+## Supplementary Analyses
+
+The repository retains supplementary demographic analyses that can examine questions such as:
+
+* age-associated reliability differences;
+* sex-associated reliability differences;
+* demographic disparities within acquisition views; and
+* demographic-by-acquisition interactions.
+
+These analyses are intentionally separate from the primary acquisition pathway.
+
+Legacy demographic-primary functions must not determine the primary AP-versus-PA conclusions.
+
+---
+
+## Repository Structure
+
+```text
+patient-or-xray/
+│
+├── config/
+│   └── study_config.yaml
+│
+├── src/pxr/
+│   ├── config.py
+│   ├── prereg.py
+│   │
+│   ├── data/
+│   │   ├── cohort.py
+│   │   ├── contracts.py
+│   │   ├── cache.py
+│   │   └── splits.py
+│   │
+│   ├── model/
+│   │   └── train.py
+│   │
+│   └── stats/
+│       ├── power.py
+│       ├── calibration.py
+│       └── fairness.py
+│
+├── notebooks/
+│   ├── 02_*.ipynb
+│   ├── 03_*.ipynb
+│   ├── 04_*.ipynb
+│   ├── 05_*.ipynb
+│   ├── 06_train.ipynb
+│   ├── 08_*.ipynb
+│   └── 09_*.ipynb
+│
+├── tests/
+│
+└── README.md
+```
+
+The major responsibilities are:
+
+`config.py` manages configuration access, scoped hashes, and cross-section validation.
+
+`cohort.py` constructs harmonized analysis cohorts from dataset manifests.
+
+`contracts.py` enforces structural guarantees on persisted research artifacts.
+
+`splits.py` manages patient-level folds, realized split fingerprints, fold membership, and OOF assembly.
+
+`cache.py` manages image caches and associated provenance.
+
+`train.py` implements model training, prediction, checkpointing, and checkpoint provenance enforcement.
+
+`power.py` implements the AP-versus-PA power gate and analysis-tier assignment.
+
+`calibration.py` implements temperature scaling and operating-threshold selection.
+
+`fairness.py` implements the primary acquisition-associated reliability analysis and demographic standardization.
+
+`prereg.py` renders the analysis plan from the frozen study configuration.
+
+---
+
+## Pipeline
+
+The intended analysis sequence is:
+
+```text
+02 → 03 → 04 → 05 → 06 → 08 → 09
+```
+
+Conceptually:
+
+```text
+Source data
+    ↓
+Cohort construction
+    ↓
+Power and eligibility
+    ↓
+Study/split freeze
+    ↓
+Image cache
+    ↓
+Model training + OOF prediction
+    ↓
+Calibration + threshold freezing
+    ↓
+Primary AP–PA analysis
+```
+
+A downstream artifact should never be reused when its required upstream provenance no longer matches.
+
+---
+
+## Testing and Quality Assurance
+
+The repository includes a substantial automated regression suite covering both conventional software behavior and research-specific invariants.
+
+At the latest QA checkpoint:
+
+```text
+609 passed
+5 skipped
+ruff clean
+```
+
+The five skipped tests are explicitly marked illustrative doctests rather than silently missing executable coverage.
+
+The model-training test suite contains **49 executing tests** covering critical behaviors including checkpoint provenance, wrong split rejection, wrong membership rejection, site and fold mismatches, reordered labels, architecture mismatches, cohort mismatches, missing provenance, provenance bypass attempts, train/validation overlap, prohibited horizontal flipping, best-epoch restoration, and prediction-ID alignment.
+
+CI also guards against accidental disappearance of model-layer test coverage.
+
+The project treats historical failures as regression tests wherever possible.
+
+---
+
+## Reproducibility Philosophy
+
+A reproducible research pipeline requires more than fixed random seeds.
+
+This project distinguishes between reproducing the **experimental design** and demanding unnecessary bit-for-bit equality from nondeterministic GPU operations.
+
+The reproducibility objective is that another researcher with the same source data, frozen configuration, and repository version can reconstruct:
+
+* the same cohort definition;
+* the same patient eligibility logic;
+* the same patient partitions;
+* the same model-training protocol;
+* the same OOF prediction structure;
+* the same calibration and threshold decisions;
+* the same statistical estimands; and
+* substantively equivalent research conclusions.
+
+Configuration hashes, realized split fingerprints, checkpoint metadata, artifact provenance, automated tests, and frozen analysis decisions work together to support that objective.
+
+---
+
+## Current Regeneration State
+
+Following the most recent QA and provenance refactor, the codebase has passed the current automated validation suite.
+
+Existing trained models do **not automatically require GPU retraining**. The restored model tests establish that the checkpoint-provenance enforcement machinery behaves correctly, while the training notebook performs the final runtime check against the actual persisted checkpoint files.
+
+If those real checkpoints fail their provenance assertions, they must not be reused.
+
+Following changes to downstream analysis configuration, stale artifacts should be regenerated according to their dependency boundary rather than indiscriminately retraining the entire pipeline.
+
+---
+
+## Research Integrity Principles
+
+Several principles govern development of this repository:
+
+**Do not select on the result being studied.** Model selection is based on predictive validation performance, not acquisition-associated reliability.
+
+**Do not trust filenames as provenance.** Verify the contents and realized patient membership.
+
+**Do not trust balanced folds as evidence of correct splitting.** Patient identity must be stable under row reordering.
+
+**Do not trust "OOF" as a label.** Demonstrate that each prediction came from a model that did not train on that patient.
+
+**Do not silently reinterpret missing data.** Missingness and uncertain labels must follow explicit policies.
+
+**Do not change methodology in response to an inconvenient result.** Null results are valid research outcomes.
+
+**Do not overstate causal evidence.** Demographic standardization does not transform observational acquisition differences into causal effects.
+
+**Do not regenerate more than necessary.** Every defect should have a defined artifact invalidation boundary.
+
+**Do not trust a green test count without knowing what was actually tested.** Test discovery and critical-module coverage are themselves QA requirements.
+
+---
+
+## Scope of the Fairness Claim
+
+The word *fairness* in this project refers to the distribution of model reliability across clinically meaningful acquisition pathways.
+
+The study does not assume that acquisition view is itself a protected demographic characteristic. Instead, it asks whether an imaging pathway disproportionately associated with particular patient circumstances is also associated with systematically different model error.
+
+The demographic standardization component then asks whether measured age and sex composition account for that reliability difference.
+
+This distinction is central to the project:
+
+> **The study is not primarily asking whether the model treats demographic groups differently. It is asking whether model errors differ across AP and PA acquisition conditions, and whether measured demographic composition helps explain that difference.**
+
+---
+
+## Limitations
+
+The study has several important limitations that should remain visible when interpreting its results.
+
+Most importantly, AP versus PA is not randomized. Acquisition view can encode clinical severity, mobility, positioning, portable imaging, equipment, and care setting. Age-and-sex standardization therefore addresses only measured demographic composition and cannot isolate the causal effect of projection.
+
+FNR is also threshold-dependent, making calibration and operating-point selection important components of the experimental design.
+
+Dataset-specific label generation and reporting practices may differ across institutions despite harmonization, and differences between hospitals may reflect both model behavior and genuine differences in clinical populations and imaging workflows.
+
+Cross-institutional consistency should consequently be interpreted as replication of an **acquisition-associated reliability pattern**, not proof of a universal biological or causal mechanism.
+
+---
+
+## Project Status
+
+The repository is currently in the **analysis regeneration and final validation stage**.
+
+The major methodological refactor from a demographic-primary design to an acquisition-primary design was completed before interpreting results under the new estimand. The codebase has subsequently undergone dedicated QA focused on patient partition stability, checkpoint provenance, OOF integrity, demographic standardization, hierarchical interpretation, configuration consistency, statistical inference, and test coverage.
+
+The remaining objective is to regenerate the required downstream artifacts under the frozen and validated pipeline, verify real checkpoint provenance at runtime, and produce the final institutional analyses.
+
+---
+
+## Citation
+
+A formal citation will be added following publication.
+
+Until then, please cite the repository and project title when referring to this work:
+
+> **Is It the Patient or the X-Ray? Disentangling Demographic and Acquisition-Associated Reliability Disparities in Chest X-Ray AI Across Institutions.**
+
+---
+
+## License
+
+Add the project's chosen software and research-data licensing information here before public release. Dataset access remains subject to the individual licenses, data-use agreements, and credentialing requirements of MIMIC-CXR, CheXpert, NIH ChestX-ray14, and their respective providers.

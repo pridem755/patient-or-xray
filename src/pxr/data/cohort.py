@@ -462,8 +462,20 @@ def apply_uncertain_policy(df: pd.DataFrame, labels: Iterable[str], policy: str)
     out = df.copy()
     replacement = float("nan") if policy == "nan" else 0.0
     for lab in labels:
-        if lab in out.columns:
-            out[lab] = out[lab].where(out[lab] != -1.0, replacement)
+        if lab not in out.columns:
+            continue
+        # Coerce first. Comparing an object column against -1.0 is silently False
+        # everywhere, so the policy would no-op and uncertain observations would
+        # reach the analysis as -1 - read downstream as "not positive", which is
+        # exactly the conversion this policy exists to make explicit.
+        try:
+            numeric = pd.to_numeric(out[lab])
+        except (TypeError, ValueError) as exc:
+            raise CohortBuildError(
+                f"label column {lab!r} is not numeric ({out[lab].dtype}), so the "
+                f"uncertain policy cannot be applied to it: {exc}"
+            ) from exc
+        out[lab] = numeric.where(numeric != -1.0, replacement)
     return out
 
 
@@ -554,6 +566,14 @@ def _derive_no_finding(df: pd.DataFrame, cfg: Config, site: str) -> pd.DataFrame
     if not pathologies:  # pragma: no cover - defensive
         return df
     out = df.copy()
+
+    # No guard is placed here on purpose. A row with no pathology mentioned is
+    # indistinguishable, at this layer, from a row whose labels were lost - and with
+    # mention-based labels the first is both legitimate and common, so any rule that
+    # rejected it would reject real data. Label-join integrity is enforced upstream
+    # instead, where it is decidable: the site loaders join with ``validate="m:1"``,
+    # keep only rows that matched on both sides, require the full observation schema
+    # to be present, and record the unmatched count in the cohort flow.
     out[_NO_FINDING] = (~(out[pathologies] == 1).any(axis=1)).astype(float)
     return out
 
@@ -581,7 +601,7 @@ def verify_manifest(
 
     Examples
     --------
-    >>> verify_manifest("chexpert", cfg, "data/metadata/chexpert", names)
+    >>> verify_manifest("chexpert", cfg, "data/metadata/chexpert", names)  # doctest: +SKIP
     """
     names = pd.Series(sorted(set(image_manifest)), dtype="string")
     if names.empty:
@@ -679,9 +699,9 @@ def build_cohort(
 
     Examples
     --------
-    >>> res = build_cohort("nih", cfg, "data/metadata/nih", image_manifest=names)
-    >>> print(res.flow)
-    >>> res.exclusion_summary()
+    >>> res = build_cohort("nih", cfg, "data/metadata/nih", image_manifest=names)  # doctest: +SKIP
+    >>> print(res.flow)  # doctest: +SKIP
+    >>> res.exclusion_summary()  # doctest: +SKIP
     """
     policy = uncertain_policy or cfg.data["labels"]["uncertain_policy"]["primary"]
     flow = CohortFlow(site=site)

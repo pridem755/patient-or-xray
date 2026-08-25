@@ -914,11 +914,24 @@ def analyse_acquisition(
                 "standardised estimate rests on an unstable stratification"
             )
             standardised.positivity_ok = False
-    if len(delta_draws) < replicates:
+    # A replicate that yields no usable stratum at all is discarded, so the interval
+    # is a percentile of the resamples in which estimation happened to succeed. Past
+    # the same tolerance that governs partial stratum exclusion, that selection is
+    # itself a positivity failure: the population is too thin to stratify, and a
+    # narrow interval over the surviving replicates would read as precision.
+    discarded = replicates - len(delta_draws)
+    if discarded:
+        share = discarded / max(1, replicates)
         notes.append(
-            f"{replicates - len(delta_draws)} of {replicates} replicates yielded no "
+            f"{discarded} of {replicates} replicates ({share:.1%}) yielded no "
             "usable stratum and were discarded"
         )
+        if share > max_dropped_share:
+            notes.append(
+                f"discarded replicates exceeded {max_dropped_share:.0%}; the "
+                "interval describes only the resamples that could be standardised"
+            )
+            standardised.positivity_ok = False
     return AcquisitionAnalysis(label=label, site=site, raw=raw_estimate,
                                standardised=standardised, support=support, notes=notes)
 

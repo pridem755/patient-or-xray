@@ -640,8 +640,14 @@ def train_fold(
                 break
 
     history.best_val_macro_auroc = best_score
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    if best_state is None:
+        raise TrainError(
+            f"{site} fold {fold}: no epoch produced a scoreable validation "
+            "macro-AUROC, so there is no best checkpoint to restore. This means no "
+            "label had both classes present in validation; the fold cannot support "
+            "model selection and must not be saved."
+        )
+    model.load_state_dict(best_state)
 
     if checkpoint_dir is not None:
         directory = Path(checkpoint_dir)

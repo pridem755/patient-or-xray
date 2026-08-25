@@ -36,7 +36,10 @@ extend-exclude = ["notebooks"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+# src is on testpaths so the module docstring examples actually run. Examples that
+# only illustrate usage carry an explicit +SKIP; anything left executable is a test.
+testpaths = ["tests", "src"]
+addopts = "--doctest-modules"
 
 [tool.ruff.lint.isort]
 known-first-party = ["pxr"]

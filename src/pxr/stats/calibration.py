@@ -344,9 +344,21 @@ def calibrate_fold(
         column per label, plus ``view``.
     arm
         ``"global"`` fits one temperature per label; ``"view"`` fits one per view.
-        The threshold is then selected from the *combined* calibrated validation
-        population either way, so the arms differ only in calibration and not in the
-        decision policy applied to AP and PA patients.
+        A single threshold is selected from the *combined* calibrated validation
+        population either way.
+
+        The two arms are not equivalent decision rules, and the difference matters
+        for how the view arm may be read. Under ``"global"`` one temperature and one
+        threshold apply to every patient, so AP and PA films are judged by an
+        identical rule and the measured gap is a property of the model. Under
+        ``"view"`` the per-view temperatures are monotone but different, so applying
+        one threshold to the calibrated scores puts AP and PA at *different effective
+        raw-score operating points*. That absorbs part of the very disparity the
+        study is measuring, which is why the view arm is a pre-specified sensitivity
+        analysis and never the primary: it answers "what would remain if each
+        projection were calibrated on its own", not "how does the deployed model
+        behave". The primary arm is ``analysis.calibration.primary_arm`` in the
+        study configuration.
     uncalibratable
         What to do with a label whose temperature cannot be fitted. ``"identity"``
         leaves its scores untouched at ``T = 1`` and records the reason on the result;

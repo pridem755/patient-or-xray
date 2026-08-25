@@ -670,7 +670,7 @@ def validate_primary_cohort(
 
     Examples
     --------
-    >>> report = validate_primary_cohort(
+    >>> report = validate_primary_cohort(  # doctest: +SKIP
     ...     df,
     ...     analysis_labels=cfg.analysis_labels,
     ...     observation_labels=cfg.observation_schema("nih"),
@@ -678,7 +678,7 @@ def validate_primary_cohort(
     ...     expected_site="nih",
     ...     expected_config_hash=cfg.config_hash,
     ... )
-    >>> print(report.summary())
+    >>> print(report.summary())  # doctest: +SKIP
     """
     return _validate(
         df,

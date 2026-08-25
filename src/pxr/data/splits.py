@@ -180,9 +180,9 @@ def assign_folds(
 
     Examples
     --------
-    >>> mimic = assign_folds(mimic, is_training_site=True,
+    >>> mimic = assign_folds(mimic, is_training_site=True,  # doctest: +SKIP
     ...                      stratify_by=["view", "sex", "Cardiomegaly"])
-    >>> sorted(mimic["fold"].unique())
+    >>> sorted(mimic["fold"].unique())  # doctest: +SKIP
     [0, 1, 2, 3, 4]
     """
     if "patient_id" not in cohort.columns:
@@ -201,6 +201,11 @@ def assign_folds(
         raise SplitError(
             "patient_id is not unique; assign folds on a one-image-per-patient cohort "
             "or group rows by patient first"
+        )
+    if not out.index.is_unique:
+        raise SplitError(
+            "the cohort's DataFrame index is not unique, so fold labels cannot be "
+            "written back to individual rows; call reset_index(drop=True) first"
         )
     if not stratify_by:
         raise SplitError(
@@ -360,8 +365,8 @@ def fold_membership(
 
     Examples
     --------
-    >>> role = fold_membership(0, mimic, stratify_by=["view", "sex"])
-    >>> role.value_counts(normalize=True).round(2).to_dict()
+    >>> role = fold_membership(0, mimic, stratify_by=["view", "sex"])  # doctest: +SKIP
+    >>> role.value_counts(normalize=True).round(2).to_dict()  # doctest: +SKIP
     {'train': 0.68, 'test': 0.2, 'val': 0.12}
     """
     if not 0 <= fold < n_folds:

@@ -8,6 +8,28 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+
+      # CPU torch. The training and checkpoint-provenance tests open with
+      # importorskip("torch"); without it they are collected, skipped, and the run
+      # still reports success while the model layer goes entirely unexercised.
+      # That is how the provenance suite went dark once already.
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
+
       - run: ruff check .
+
+      # Fail if the model tests are not actually running, whatever the reason.
+      - name: refuse a silently skipped model layer
+        run: |
+          python - <<'PY'
+          import subprocess, sys
+          out = subprocess.run([sys.executable, "-m", "pytest", "tests/test_train.py",
+                                "--collect-only", "-q"],
+                               capture_output=True, text=True).stdout
+          n = out.count("tests/test_train.py::")
+          print(f"model tests collected: {n}")
+          if n < 40:
+              sys.exit(f"expected the full training suite, collected {n}")
+          PY
+
       - run: pytest -q
