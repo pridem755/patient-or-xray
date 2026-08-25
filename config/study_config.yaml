@@ -30,7 +30,8 @@ paths:
 sites:
   mimic-cxr:
     display_name: MIMIC-CXR
-    role: primary_source                  
+    role: primary_source
+    image_archive: mimic_images.zip                  
     metadata_files:
       records: mimic-cxr-2.0.0-metadata.csv     
       labels: mimic-cxr-2.0.0-chexpert.csv      
