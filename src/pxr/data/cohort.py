@@ -172,8 +172,6 @@ def canonical_image_key(
     text = values.astype("string").str.replace(r"\\", "/", regex=True)
 
     if pattern is not None:
-        # Checked before extracting: pandas raises its own ValueError on a
-        # group-less pattern, which says nothing about which config key is wrong.
         if re.compile(pattern).groups == 0:
             raise CohortBuildError(f"image_key_pattern {pattern!r} has no capture groups")
         extracted = text.str.extract(pattern)
@@ -332,10 +330,6 @@ def apply_uncertain_policy(df: pd.DataFrame, labels: Iterable[str], policy: str)
     for lab in labels:
         if lab not in out.columns:
             continue
-        # Coerce first. Comparing an object column against -1.0 is silently False
-        # everywhere, so the policy would no-op and uncertain observations would
-        # reach the analysis as -1 - read downstream as "not positive", which is
-        # exactly the conversion this policy exists to make explicit.
         try:
             numeric = pd.to_numeric(out[lab])
         except (TypeError, ValueError) as exc:
@@ -436,13 +430,6 @@ def _derive_no_finding(df: pd.DataFrame, cfg: Config, site: str) -> pd.DataFrame
         return df
     out = df.copy()
 
-    # No guard is placed here on purpose. A row with no pathology mentioned is
-    # indistinguishable, at this layer, from a row whose labels were lost - and with
-    # mention-based labels the first is both legitimate and common, so any rule that
-    # rejected it would reject real data. Label-join integrity is enforced upstream
-    # instead, where it is decidable: the site loaders join with ``validate="m:1"``,
-    # keep only rows that matched on both sides, require the full observation schema
-    # to be present, and record the unmatched count in the cohort flow.
     out[_NO_FINDING] = (~(out[pathologies] == 1).any(axis=1)).astype(float)
     return out
 
