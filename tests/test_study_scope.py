@@ -174,3 +174,66 @@ class TestGenericKeyNormalisationStillWorks:
 
         with pytest.raises(CohortBuildError, match="capture groups"):
             canonical_image_key(pd.Series(["a.jpg"]), pattern="nogroups")
+
+
+class TestRestampCannotBlessAnIncompatibleCheckpoint:
+    """The re-stamp changes a config stamp, so it must prove nothing else moved.
+
+    ``CheckpointProvenance`` records no training hyperparameter, so
+    ``assert_matches`` cannot see a changed learning rate, image size, augmentation
+    or seed. The sidecar written by ``train_fold`` does record them; the re-stamp is
+    the only thing that reads it back.
+    """
+
+    def _tools(self):
+        import sys
+        sys.path.insert(0, str(REPO / "scripts"))
+        from restamp_checkpoints import MODEL_DETERMINING, training_settings_differ
+        return MODEL_DETERMINING, training_settings_differ
+
+    def _train_cfg(self, cfg):
+        from pxr.model.train import training_config_from
+        return training_config_from(cfg)
+
+    def _sidecar(self, tmp_path, train_cfg, fold=0, **overrides):
+        recorded = {k: str(v) for k, v in vars(train_cfg).items()}
+        recorded.update({k: str(v) for k, v in overrides.items()})
+        (tmp_path / f"mimic-cxr_fold{fold}_config.json").write_text(
+            json.dumps(recorded), encoding="utf-8")
+        return tmp_path
+
+    def test_an_identical_config_is_accepted(self, cfg, tmp_path):
+        _, differ = self._tools()
+        tc = self._train_cfg(cfg)
+        assert differ(self._sidecar(tmp_path, tc), 0, tc) == []
+
+    def test_a_missing_sidecar_is_refused(self, cfg, tmp_path):
+        _, differ = self._tools()
+        problems = differ(tmp_path, 0, self._train_cfg(cfg))
+        assert problems and "no training config recorded" in problems[0]
+
+    @pytest.mark.parametrize("field,value", [
+        ("lr", 0.001),                 # different optimisation
+        ("image_size", 320),           # different input geometry
+        ("horizontal_flip", True),     # the prohibited augmentation
+        ("seed", 7),                   # different initialisation and shuffling
+        ("positive_weighting", False),  # different loss
+        ("max_positive_weight", 5.0),
+        ("rotation_degrees", 15.0),
+    ])
+    def test_a_changed_training_setting_is_refused(self, cfg, tmp_path, field, value):
+        _, differ = self._tools()
+        tc = self._train_cfg(cfg)
+        problems = differ(self._sidecar(tmp_path, tc, **{field: value}), 0, tc)
+        assert any(field in p for p in problems), problems
+
+    def test_every_model_determining_field_is_guarded(self, cfg):
+        """A new TrainConfig field must be classified, not silently unguarded."""
+        guarded, _ = self._tools()
+        tc = self._train_cfg(cfg)
+        # labels and architecture are checked against the checkpoint's provenance;
+        # num_workers changes throughput, not weights.
+        exempt = {"labels", "architecture", "num_workers"}
+        unguarded = set(vars(tc)) - set(guarded) - exempt
+        assert not unguarded, (
+            f"TrainConfig fields neither guarded nor exempt: {sorted(unguarded)}")
