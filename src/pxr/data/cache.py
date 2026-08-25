@@ -27,12 +27,8 @@ __all__ = [
     "verify_cache",
 ]
 
-#: Bumped when the on-disk layout changes, so an old cache is rejected rather than
-#: misread by newer code.
 CACHE_VERSION = 1
 
-#: Images per shard. Large enough that per-file overhead is negligible, small enough
-#: that a partial failure loses one shard rather than the whole cache.
 DEFAULT_SHARD_SIZE = 8192
 
 
@@ -164,7 +160,7 @@ def build_cache(
     """
     try:
         from PIL import Image
-    except ImportError as exc:  # pragma: no cover - environment dependent
+    except ImportError as exc:  
         raise CacheError("Pillow is required to build an image cache") from exc
 
     zip_path, out_dir = Path(zip_path), Path(out_dir)
