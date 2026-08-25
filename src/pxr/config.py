@@ -497,6 +497,19 @@ def _validate(data: dict) -> None:
         raise ConfigError(
             f"analysis.exposure_levels must name exactly two levels, got {levels}"
         )
+    # cohort.allowed_views decides which images are eligible; analysis.exposure_levels
+    # decides which arms are contrasted. They describe the same exposure, so a
+    # disagreement would either analyse an arm the cohort excluded or retain images
+    # no arm claims.
+    allowed = data.get("cohort", {}).get("allowed_views")
+    if exposure == "view" and allowed is not None and levels:
+        if {str(v).strip().upper() for v in allowed} != {str(v).strip().upper() for v in levels}:
+            raise ConfigError(
+                f"cohort.allowed_views {sorted(allowed)} and analysis.exposure_levels "
+                f"{list(levels)} name different acquisition sets; they define the same "
+                "exposure and must agree"
+            )
+
     if exposure == "view" and levels and levels != EXPECTED_VIEW_LEVELS:
         raise ConfigError(
             f"analysis.exposure_levels is {levels}, but the endpoint is defined as "

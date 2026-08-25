@@ -95,14 +95,18 @@ labels:
 # Cohort construction
 # -----------------------------------------------------------------------------
 cohort:
-  frontal_only: true
-  allowed_views: [AP, PA]                  
-  drop_missing_view: true
+  # allowed_views is the study exposure. It drives cohort eligibility directly and
+  # the loader refuses a config where it disagrees with analysis.exposure_levels.
+  allowed_views: [AP, PA]
   adults_only: true
   age_min: 18
   age_max: 120
-  one_image_per_patient: true           
-  min_manifest_match_rate: 0.95            
+  min_manifest_match_rate: 0.95
+  # frontal_only, drop_missing_view and one_image_per_patient were removed: no
+  # alternative behaviour was implemented for any of them, so they described a
+  # configurability the pipeline does not have. Laterals and view-less images are
+  # always excluded with their own counted reason, and a patient contributing more
+  # than one retained image always raises rather than being silently selected from.
 
 # -----------------------------------------------------------------------------
 # Demographics
@@ -139,7 +143,7 @@ model:
   image_size: 224
   channels: 3                              
   batch_size: 32
-  optimizer: adamw
+  optimizer: adamw                         # metadata: train_fold uses AdamW
   lr: 1.0e-4
   weight_decay: 1.0e-5
   max_epochs: 30
@@ -150,7 +154,6 @@ model:
   early_stopping:
     monitor: val_macro_auroc               
     patience: 5
-  seeds: [0, 1, 2]
   deterministic: true
   augmentation:                            
     horizontal_flip: false                 

@@ -12,6 +12,7 @@ from pxr.config import Config
 
 __all__ = [
     "CohortBuildError",
+    "allowed_views",
     "CohortBuildResult",
     "CohortFlow",
     "apply_uncertain_policy",
@@ -24,7 +25,17 @@ __all__ = [
 _NO_FINDING = "No Finding"
 
 LATERAL_CODES: frozenset[str] = frozenset({"LATERAL", "LL", "RL"})
-FRONTAL_CODES: frozenset[str] = frozenset({"AP", "PA"})
+
+
+def allowed_views(cfg: Config) -> frozenset[str]:
+    """Acquisition codes eligible for the cohort, from ``cohort.allowed_views``.
+
+    Read from configuration rather than hardcoded because these codes *are* the
+    study exposure: ``analysis.exposure_levels`` names the same two, and the config
+    loader refuses a configuration in which the two disagree. One authoritative
+    source, checked, rather than a constant that silently outranks the config.
+    """
+    return frozenset(str(v).strip().upper() for v in cfg.cohort["allowed_views"])
 
 
 class CohortBuildError(RuntimeError):
@@ -367,7 +378,8 @@ def _classify(df: pd.DataFrame, cfg: Config) -> pd.Series:
     outcome = pd.Series("retained", index=df.index, dtype="object")
     outcome[~frontal] = "lateral"
     outcome[frontal & view.isna()] = "view_missing"
-    outcome[frontal & view.notna() & ~view.isin(FRONTAL_CODES)] = "view_nonstandard"
+    eligible = allowed_views(cfg)
+    outcome[frontal & view.notna() & ~view.isin(eligible)] = "view_nonstandard"
     outcome[(outcome == "retained") & ~has_demo] = "demographics_missing"
     return outcome
 

@@ -25,16 +25,10 @@ It updates the **configuration stamp** only, and only after verifying the
   patients chose the stopping epoch;
 * label order, architecture, site and fold must match;
 * every model-determining training setting recorded in the sidecar
-  ``{site}_fold{fold}_config.json`` must equal the current ``TrainConfig`` -
-  image size, learning rate, weight decay, batch size, epoch budget, patience,
-  warmup, positive weighting and its cap, every augmentation parameter, and the
-  seed.
-
-That last check exists because ``CheckpointProvenance`` records none of those
-fields, so ``assert_matches`` cannot see them. Without it a checkpoint trained at a
-different learning rate, image size or augmentation setting would be re-stamped as
-current and the paper would report settings that did not produce it. The sidecar is
-written by ``train_fold`` at training time and, before this, was never read back.
+  ``{site}_fold{fold}_config.json`` must equal the current ``TrainConfig``, via the
+  shared ``pxr.model.train.training_settings_differ``. ``load_checkpoint`` applies
+  the same comparison on the normal load path, so there is one implementation of
+  what "same experiment" means rather than two that can drift apart.
 
 If any of those differ the checkpoint is left untouched and reported. Nothing here
 overwrites a fingerprint; a fingerprint mismatch is a real invalidation and must be
@@ -57,7 +51,11 @@ import pandas as pd
 
 from pxr.config import load_config
 from pxr.data.splits import fold_membership, membership_fingerprint, split_fingerprint
-from pxr.model.train import CheckpointProvenance, training_config_from
+from pxr.model.train import (
+    CheckpointProvenance,
+    training_config_from,
+    training_settings_differ,
+)
 
 SITE = "mimic-cxr"
 
@@ -131,7 +129,7 @@ def main() -> int:
             problems.append(f"architecture {prov.architecture}")
         if prov.site != SITE or int(prov.fold) != fold:
             problems.append(f"site/fold {prov.site}/{prov.fold}")
-        problems += training_settings_differ(models, fold, train_cfg)
+        problems += training_settings_differ(models, SITE, fold, train_cfg)
         if problems:
             refused.append((path.name, "; ".join(problems)))
             continue
@@ -145,6 +143,8 @@ def main() -> int:
             shutil.copy2(path, path.with_suffix(".pt.pre-restamp"))
             payload["provenance"]["cohort_hash"] = cfg.cohort_hash
             torch.save(payload, path)
+            migrate_history(models, SITE, fold, cfg.cohort_hash,
+                            expected_split, membership[fold])
 
     print()
     for name, old, new in restamped:
@@ -165,40 +165,23 @@ def main() -> int:
     return 0
 
 
-#: Settings that determine the trained weights. ``num_workers`` is excluded: it
-#: changes throughput, not the model. ``labels`` and ``architecture`` are already
-#: checked against the checkpoint's own provenance.
-MODEL_DETERMINING = (
-    "image_size", "batch_size", "lr", "weight_decay", "max_epochs", "patience",
-    "warmup_epochs", "mixed_precision", "positive_weighting", "max_positive_weight",
-    "rotation_degrees", "translate_fraction", "scale_range", "horizontal_flip", "seed",
-)
+def migrate_history(models: Path, site: str, fold: int, cohort_hash: str,
+                    split_fp: str, membership_fp: str) -> None:
+    """Stamp an existing history with the provenance the checkpoint just proved.
 
-
-def training_settings_differ(models: Path, fold: int, train_cfg) -> list[str]:
-    """Compare the sidecar training config against the current one.
-
-    Returns a list of human-readable differences, empty when they agree. A missing
-    sidecar is itself a difference: without it there is no record of how the
-    checkpoint was trained, so nothing can be certified about it.
+    Histories written before stamping existed carry no provenance columns, so
+    notebook 06 refuses to plot them. Retraining purely to obtain a stamped history
+    would be absurd; the fingerprints were verified above, so the same values that
+    certify the checkpoint certify its history.
     """
-    sidecar = models / f"{SITE}_fold{fold}_config.json"
-    if not sidecar.exists():
-        return [f"no training config recorded at {sidecar.name}"]
-
-    import json
-
-    recorded = json.loads(sidecar.read_text(encoding="utf-8"))
-    out = []
-    for field in MODEL_DETERMINING:
-        if field not in recorded:
-            out.append(f"{field} absent from the recorded config")
-            continue
-        # train_fold stores str(value); compare in that form
-        now, then = str(getattr(train_cfg, field)), str(recorded[field])
-        if now != then:
-            out.append(f"{field} was {then}, config now says {now}")
-    return out
+    path = models / f"{site}_fold{fold}_history.csv"
+    if not path.exists():
+        return
+    frame = pd.read_csv(path)
+    shutil.copy2(path, path.with_suffix(".csv.pre-restamp"))
+    frame.assign(site=site, fold=fold, cohort_hash=cohort_hash,
+                 split_fingerprint=split_fp,
+                 membership_fingerprint=membership_fp).to_csv(path, index=False)
 
 
 def fail(message: str) -> int:

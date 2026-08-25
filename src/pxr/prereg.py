@@ -35,6 +35,7 @@ def render_analysis_plan(
     *,
     sensitivity: pd.DataFrame | None = None,
     frozen_config_path: str | None = None,
+    require_sensitivity: bool = True,
 ) -> str:
     """Render the preregistration as markdown.
 
@@ -76,7 +77,24 @@ def render_analysis_plan(
     thresh = cfg.analysis["threshold_rule"]
     boot = cfg.analysis["bootstrap"]
 
-    sens_section = ""
+    # The frozen design promises a tier-sensitivity analysis, so a plan rendered
+    # without one is not the plan the study committed to. Rendering it silently
+    # would let an incomplete preregistration be tagged as complete.
+    if require_sensitivity and (sensitivity is None or sensitivity.empty):
+        raise PreregError(
+            "the tier-sensitivity table is missing, so the analysis plan cannot be "
+            "rendered complete. Section 4.4 is part of the frozen design: run "
+            "notebook 03 to produce tier_sensitivity_<analysis_hash>.csv, or pass "
+            "require_sensitivity=False to render an explicitly incomplete draft."
+        )
+
+    sens_section = """
+### 4.4 Sensitivity of the tier assignment
+
+**NOT PRESENT IN THIS DRAFT.** The tier-sensitivity table was unavailable when this
+plan was rendered, so the section the frozen design calls for is absent. This draft
+must not be tagged as the preregistration.
+"""
     if sensitivity is not None and not sensitivity.empty:
         stable = sensitivity["stable"].all() if "stable" in sensitivity.columns else None
         cols = [c for c in sensitivity.columns if c != "stable"]

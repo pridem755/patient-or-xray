@@ -163,6 +163,113 @@ class CheckpointProvenance:
             )
 
 
+# --------------------------------------------------------------------------- #
+# Training-configuration provenance
+# --------------------------------------------------------------------------- #
+
+#: Settings that determine the trained weights. ``num_workers`` changes throughput
+#: only. ``labels`` and ``architecture`` are carried on the checkpoint's own
+#: provenance and checked by :meth:`CheckpointProvenance.assert_matches`, so they
+#: are verified there rather than twice.
+MODEL_DETERMINING: tuple[str, ...] = (
+    "image_size", "batch_size", "lr", "weight_decay", "max_epochs", "patience",
+    "warmup_epochs", "mixed_precision", "positive_weighting", "max_positive_weight",
+    "rotation_degrees", "translate_fraction", "scale_range", "horizontal_flip", "seed",
+)
+
+#: Fields deliberately outside the comparison, with the reason.
+EXEMPT_FROM_PROVENANCE: dict[str, str] = {
+    "labels": "carried on the checkpoint provenance",
+    "architecture": "carried on the checkpoint provenance",
+    "num_workers": "affects throughput, not weights",
+}
+
+
+def training_config_path(directory: str | Path, site: str, fold: int) -> Path:
+    """Where :func:`train_fold` records the settings a checkpoint was trained under."""
+    return Path(directory) / f"{site}_fold{fold}_config.json"
+
+
+def training_settings_differ(
+    directory: str | Path, site: str, fold: int, config: TrainConfig
+) -> list[str]:
+    """Differences between a checkpoint's recorded training settings and ``config``.
+
+    Returns an empty list when they agree.
+
+    :class:`CheckpointProvenance` records no hyperparameter, so
+    :meth:`CheckpointProvenance.assert_matches` cannot see a changed learning rate,
+    input size, augmentation or seed. :func:`train_fold` writes them to a sidecar at
+    training time; this is what reads them back. Without it a checkpoint trained
+    under different settings loads cleanly and the study reports settings that did
+    not produce it.
+
+    A missing sidecar is itself a difference. It is not evidence of agreement: it is
+    the absence of any record, and cannot be treated as equivalence.
+    """
+    sidecar = training_config_path(directory, site, fold)
+    if not sidecar.exists():
+        return [f"no training configuration recorded at {sidecar.name}"]
+
+    recorded = json.loads(sidecar.read_text(encoding="utf-8"))
+    out: list[str] = []
+    for name in MODEL_DETERMINING:
+        if name not in recorded:
+            out.append(f"{name} absent from the recorded configuration")
+            continue
+        # train_fold stores str(value); compare in that form.
+        now, then = str(getattr(config, name)), str(recorded[name])
+        if now != then:
+            out.append(f"{name} was {then}, configuration now says {now}")
+    return out
+
+
+
+HISTORY_PROVENANCE: tuple[str, ...] = (
+    "site", "fold", "cohort_hash", "split_fingerprint", "membership_fingerprint",
+)
+
+
+def history_path(directory: str | Path, site: str, fold: int) -> Path:
+    """Where :func:`train_fold` records a fold's epoch-by-epoch history."""
+    return Path(directory) / f"{site}_fold{fold}_history.csv"
+
+
+def history_provenance_differs(
+    directory: str | Path, site: str, fold: int, provenance: CheckpointProvenance
+) -> list[str]:
+    """Differences between a history file's provenance and a checkpoint's.
+
+    Returns an empty list when they agree. A history written before this stamping
+    existed carries no provenance columns; that is reported rather than assumed
+    equivalent, because an unstamped history cannot be shown to describe the
+    checkpoint beside it.
+    """
+    import pandas as pd
+
+    path = history_path(directory, site, fold)
+    if not path.exists():
+        return [f"no training history at {path.name}"]
+
+    frame = pd.read_csv(path)
+    missing = [c for c in HISTORY_PROVENANCE if c not in frame.columns]
+    if missing:
+        return [f"{path.name} predates history stamping (no {', '.join(missing)})"]
+
+    expected = {
+        "site": provenance.site, "fold": int(provenance.fold),
+        "cohort_hash": provenance.cohort_hash,
+        "split_fingerprint": provenance.split_fingerprint,
+        "membership_fingerprint": provenance.membership_fingerprint,
+    }
+    out = []
+    for column, want in expected.items():
+        seen = set(frame[column].dropna().astype(str))
+        if seen != {str(want)}:
+            out.append(f"{column} is {sorted(seen)}, checkpoint says {want}")
+    return out
+
+
 def save_checkpoint(
     model,
     provenance: CheckpointProvenance,
@@ -196,11 +303,21 @@ def load_checkpoint(
     site: str | None = None,
     fold: int | None = None,
     cohort_hash: str | None = None,
+    train_config: TrainConfig | None = None,
 ):
     """Load a checkpoint, refusing one from a different experiment.
 
     Every identifying argument is required. A checkpoint that is loaded without
     being checked is the failure this exists to prevent.
+
+    ``train_config`` extends the check past what the provenance record can express.
+    :class:`CheckpointProvenance` stores no hyperparameter, so without it a
+    checkpoint trained at a different learning rate, input size, augmentation
+    setting or seed matches on every recorded field and loads cleanly. Passing the
+    current :class:`TrainConfig` compares it against the sidecar
+    :func:`train_fold` wrote at training time, and a missing sidecar is refused
+    rather than read as agreement. **Every pipeline call site passes it**; it is
+    optional only so that unit tests can exercise provenance-field matching alone.
 
     Returns
     -------
@@ -209,7 +326,8 @@ def load_checkpoint(
     Raises
     ------
     TrainError
-        If the file is absent, carries no provenance, or does not match.
+        If the file is absent, carries no provenance, does not match, or - when
+        ``train_config`` is given - was trained under different settings.
     """
     import torch
 
@@ -225,6 +343,15 @@ def load_checkpoint(
         )
 
     provenance = CheckpointProvenance(**payload["provenance"])
+    if train_config is not None:
+        differences = training_settings_differ(
+            path.parent, provenance.site, int(provenance.fold), train_config)
+        if differences:
+            raise TrainError(
+                f"{path.name} was trained under different settings from the current "
+                f"configuration, so it cannot be reported as this experiment: "
+                + "; ".join(differences)
+            )
     provenance.assert_matches(
         split_fingerprint=split_fingerprint,
         membership_fingerprint=membership_fingerprint,
@@ -664,7 +791,13 @@ def train_fold(
             n_train=len(train_frame), n_val=len(val_frame),
         )
         save_checkpoint(model, provenance, directory, state=best_state)
-        history.to_frame().to_csv(directory / f"{site}_fold{fold}_history.csv", index=False)
+        # The history carries the same provenance as the checkpoint it describes, so
+        # a stale file cannot be plotted or quoted as though it were this run's.
+        history.to_frame().assign(
+            site=site, fold=fold, cohort_hash=cohort_hash,
+            split_fingerprint=split_fingerprint,
+            membership_fingerprint=membership_fingerprint,
+        ).to_csv(directory / f"{site}_fold{fold}_history.csv", index=False)
         (directory / f"{site}_fold{fold}_config.json").write_text(
             json.dumps({k: str(v) for k, v in vars(config).items()}, indent=2)
         )

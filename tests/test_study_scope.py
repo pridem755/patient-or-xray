@@ -176,20 +176,14 @@ class TestGenericKeyNormalisationStillWorks:
             canonical_image_key(pd.Series(["a.jpg"]), pattern="nogroups")
 
 
-class TestRestampCannotBlessAnIncompatibleCheckpoint:
-    """The re-stamp changes a config stamp, so it must prove nothing else moved.
+class TestCheckpointsCannotHideChangedTrainingSettings:
+    """A checkpoint must prove the settings it was trained under, not just its folds.
 
-    ``CheckpointProvenance`` records no training hyperparameter, so
-    ``assert_matches`` cannot see a changed learning rate, image size, augmentation
-    or seed. The sidecar written by ``train_fold`` does record them; the re-stamp is
-    the only thing that reads it back.
+    ``CheckpointProvenance`` records no hyperparameter, so ``assert_matches`` cannot
+    see a changed learning rate, image size, augmentation or seed. ``train_fold``
+    writes them to a sidecar; ``training_settings_differ`` reads it back, and both
+    ``load_checkpoint`` and the re-stamp tool use that one implementation.
     """
-
-    def _tools(self):
-        import sys
-        sys.path.insert(0, str(REPO / "scripts"))
-        from restamp_checkpoints import MODEL_DETERMINING, training_settings_differ
-        return MODEL_DETERMINING, training_settings_differ
 
     def _train_cfg(self, cfg):
         from pxr.model.train import training_config_from
@@ -203,37 +197,151 @@ class TestRestampCannotBlessAnIncompatibleCheckpoint:
         return tmp_path
 
     def test_an_identical_config_is_accepted(self, cfg, tmp_path):
-        _, differ = self._tools()
+        from pxr.model.train import training_settings_differ
         tc = self._train_cfg(cfg)
-        assert differ(self._sidecar(tmp_path, tc), 0, tc) == []
+        assert training_settings_differ(
+            self._sidecar(tmp_path, tc), "mimic-cxr", 0, tc) == []
 
     def test_a_missing_sidecar_is_refused(self, cfg, tmp_path):
-        _, differ = self._tools()
-        problems = differ(tmp_path, 0, self._train_cfg(cfg))
-        assert problems and "no training config recorded" in problems[0]
+        """Absence of a record is not evidence of agreement."""
+        from pxr.model.train import training_settings_differ
+        problems = training_settings_differ(
+            tmp_path, "mimic-cxr", 0, self._train_cfg(cfg))
+        assert problems and "no training configuration recorded" in problems[0]
 
     @pytest.mark.parametrize("field,value", [
-        ("lr", 0.001),                 # different optimisation
-        ("image_size", 320),           # different input geometry
-        ("horizontal_flip", True),     # the prohibited augmentation
-        ("seed", 7),                   # different initialisation and shuffling
+        ("lr", 0.001),                  # different optimisation
+        ("image_size", 320),            # different input geometry
+        ("horizontal_flip", True),      # the augmentation the study prohibits
+        ("seed", 7),                    # different initialisation and shuffling
         ("positive_weighting", False),  # different loss
         ("max_positive_weight", 5.0),
         ("rotation_degrees", 15.0),
+        ("weight_decay", 0.1),
+        ("batch_size", 8),
     ])
     def test_a_changed_training_setting_is_refused(self, cfg, tmp_path, field, value):
-        _, differ = self._tools()
+        from pxr.model.train import training_settings_differ
         tc = self._train_cfg(cfg)
-        problems = differ(self._sidecar(tmp_path, tc, **{field: value}), 0, tc)
+        problems = training_settings_differ(
+            self._sidecar(tmp_path, tc, **{field: value}), "mimic-cxr", 0, tc)
         assert any(field in p for p in problems), problems
 
-    def test_every_model_determining_field_is_guarded(self, cfg):
-        """A new TrainConfig field must be classified, not silently unguarded."""
-        guarded, _ = self._tools()
-        tc = self._train_cfg(cfg)
-        # labels and architecture are checked against the checkpoint's provenance;
-        # num_workers changes throughput, not weights.
-        exempt = {"labels", "architecture", "num_workers"}
-        unguarded = set(vars(tc)) - set(guarded) - exempt
-        assert not unguarded, (
-            f"TrainConfig fields neither guarded nor exempt: {sorted(unguarded)}")
+    def test_every_train_config_field_is_classified(self, cfg):
+        """A new TrainConfig field must be guarded or explicitly exempt."""
+        from pxr.model.train import EXEMPT_FROM_PROVENANCE, MODEL_DETERMINING
+        unclassified = (set(vars(self._train_cfg(cfg)))
+                        - set(MODEL_DETERMINING) - set(EXEMPT_FROM_PROVENANCE))
+        assert not unclassified, (
+            f"TrainConfig fields neither guarded nor exempt: {sorted(unclassified)}")
+
+    def test_load_checkpoint_applies_the_same_check(self):
+        """One implementation of 'same experiment', not two that can drift."""
+        import inspect
+
+        from pxr.model.train import load_checkpoint
+        source = inspect.getsource(load_checkpoint)
+        assert "training_settings_differ" in source
+        assert "train_config" in inspect.signature(load_checkpoint).parameters
+
+    def test_the_restamp_tool_shares_that_implementation(self):
+        text = (REPO / "scripts" / "restamp_checkpoints.py").read_text(encoding="utf-8")
+        assert "training_settings_differ" in text
+        assert "def training_settings_differ" not in text, "duplicate implementation"
+
+
+class TestPipelineCallSitesVerifyTrainingSettings:
+    """Every notebook that loads a checkpoint must pass the current TrainConfig."""
+
+    def test_every_notebook_load_checkpoint_passes_train_config(self):
+        offenders = []
+        for path in sorted((REPO / "notebooks").glob("*.ipynb")):
+            cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+            text = chr(10).join("".join(c["source"]) for c in cells
+                              if c["cell_type"] == "code")
+            for m in re.finditer(r"load_checkpoint\(", text):
+                seg, depth, end = text[m.start():], 0, 0
+                for i, ch in enumerate(seg):
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = i
+                            break
+                if "train_config" not in seg[:end + 1]:
+                    offenders.append(f"{path.name}: {' '.join(seg[:end+1].split())[:70]}")
+        assert not offenders, f"load_checkpoint without train_config: {offenders}"
+
+
+class TestTrainingHistoryCarriesItsProvenance:
+    """A history file must be attributable to the checkpoint it describes.
+
+    It changes no prediction, but an unstamped history from a previous run can be
+    plotted or quoted as though it described the current model.
+    """
+
+    def _provenance(self, **over):
+        from pxr.model.train import CheckpointProvenance
+        base = dict(site="mimic-cxr", fold=0, split_fingerprint="abc123",
+                    membership_fingerprint="def456",
+                    labels=["Atelectasis"], architecture="densenet121",
+                    cohort_hash="hash01")
+        base.update(over)
+        return CheckpointProvenance(**base)
+
+    def _write(self, tmp_path, **over):
+        import pandas as pd
+        cols = dict(epoch=[0, 1], train_loss=[0.7, 0.5], val_loss=[0.7, 0.6],
+                    val_macro_auroc=[0.5, 0.8], site="mimic-cxr", fold=0,
+                    cohort_hash="hash01", split_fingerprint="abc123",
+                    membership_fingerprint="def456")
+        cols.update(over)
+        pd.DataFrame(cols).to_csv(tmp_path / "mimic-cxr_fold0_history.csv", index=False)
+        return tmp_path
+
+    def test_a_matching_history_is_accepted(self, tmp_path):
+        from pxr.model.train import history_provenance_differs
+        assert history_provenance_differs(
+            self._write(tmp_path), "mimic-cxr", 0, self._provenance()) == []
+
+    def test_an_absent_history_is_reported(self, tmp_path):
+        from pxr.model.train import history_provenance_differs
+        problems = history_provenance_differs(tmp_path, "mimic-cxr", 0, self._provenance())
+        assert problems and "no training history" in problems[0]
+
+    def test_an_unstamped_history_is_refused(self, tmp_path):
+        """Pre-stamping files carry no provenance; that is not agreement."""
+        import pandas as pd
+        pd.DataFrame({"epoch": [0], "val_macro_auroc": [0.8]}).to_csv(
+            tmp_path / "mimic-cxr_fold0_history.csv", index=False)
+        from pxr.model.train import history_provenance_differs
+        problems = history_provenance_differs(tmp_path, "mimic-cxr", 0, self._provenance())
+        assert problems and "predates history stamping" in problems[0]
+
+    @pytest.mark.parametrize("column,value", [
+        ("split_fingerprint", "WRONG"),
+        ("membership_fingerprint", "WRONG"),
+        ("cohort_hash", "WRONG"),
+        ("fold", 3),
+    ])
+    def test_a_mismatched_history_is_refused(self, tmp_path, column, value):
+        from pxr.model.train import history_provenance_differs
+        problems = history_provenance_differs(
+            self._write(tmp_path, **{column: value}), "mimic-cxr", 0, self._provenance())
+        assert any(column in p for p in problems), problems
+
+    def test_train_fold_stamps_what_the_validator_requires(self):
+        import inspect
+
+        from pxr.model.train import HISTORY_PROVENANCE, train_fold
+        source = inspect.getsource(train_fold)
+        for column in HISTORY_PROVENANCE:
+            assert f"{column}=" in source, f"train_fold does not stamp {column}"
+
+    def test_notebook_06_refuses_a_mismatched_history(self):
+        cells = json.loads(
+            (REPO / "notebooks" / "06_train.ipynb").read_text(encoding="utf-8"))["cells"]
+        text = chr(10).join("".join(c["source"]) for c in cells)
+        assert "history_provenance_differs" in text
+        assert "refusing to plot a history" in text
