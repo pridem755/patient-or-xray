@@ -172,14 +172,14 @@ class TestLabelIntegrity:
         df["Cardiomegaly"] = df["Cardiomegaly"].astype(object)
         df.loc[0, "Cardiomegaly"] = "bad"
         df.loc[1, "Cardiomegaly"] = 2
-        r = validate(df)  # must not raise TypeError
+        r = validate(df)  # Verify validate does not raise TypeError.
         v = next(x for x in r.violations if x.check == "labels.values")
         assert v.n_affected == 2
 
     def test_no_finding_contradiction_rejected(self):
         """The exact defect that invalidated the previous cohort build."""
         df = make_cohort()
-        df.loc[4, "Cardiomegaly"] = 1.0  # row 4 already has No Finding = 1
+        df.loc[4, "Cardiomegaly"] = 1.0  # Contradict row 4, which already has No Finding = 1.
         v = next(
             x for x in validate(df).violations
             if x.check == "labels.no_finding_contradiction"
@@ -189,7 +189,7 @@ class TestLabelIntegrity:
     def test_contradiction_found_in_unmodelled_label(self):
         """A contradiction must not hide in a label excluded from the analysis set."""
         df = make_cohort()
-        df.loc[4, "Atelectasis"] = 1.0  # Atelectasis is observed but not analysed
+        df.loc[4, "Atelectasis"] = 1.0  # Set Atelectasis, observed but not analysed.
         assert "labels.no_finding_contradiction" in codes(validate(df))
 
     def test_missing_observation_schema_warns(self):
@@ -198,7 +198,7 @@ class TestLabelIntegrity:
             df, ANALYSIS, expected_site="site-c", expected_config_hash=HASH, strict=False
         )
         assert "labels.observation_schema_not_supplied" in codes(r)
-        assert r.ok  # warning only
+        assert r.ok  # Expect a warning rather than a failure.
 
     def test_cohort_without_no_finding_is_fine(self):
         labels = ["Cardiomegaly", "Pleural Effusion"]
@@ -293,18 +293,18 @@ class TestNoFindingDerivation:
 
     def test_consistent_derivation_passes(self):
         df = make_cohort()
-        # rows 0 and 2 are Cardiomegaly-positive, 1 and 3 Effusion-positive
+        # Position Cardiomegaly on rows 0 and 2, Effusion on rows 1 and 3.
         df["No Finding"] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
         assert validate(df).ok
 
     def test_no_finding_with_positive_disease_rejected(self):
         df = make_cohort()
-        df["No Finding"] = [1.0, 0.0, 0.0, 0.0, 1.0, 1.0]   # row 0 has Cardiomegaly=1
+        df["No Finding"] = [1.0, 0.0, 0.0, 0.0, 1.0, 1.0]   # Contradict row 0, already positive.
         assert "labels.no_finding_derivation" in codes(validate(df))
 
     def test_disease_free_row_marked_not_no_finding_rejected(self):
         df = make_cohort()
-        df["No Finding"] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]   # row 4 has no positive
+        df["No Finding"] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]   # Deny No Finding on a negative row.
         assert "labels.no_finding_derivation" in codes(validate(df))
 
     def test_missing_no_finding_column_is_not_an_error(self):

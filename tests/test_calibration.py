@@ -28,7 +28,7 @@ def overconfident(n=2000, seed=0, sharpness=2.5):
     temperature should be near 1. Sharpening above 1 makes them overconfident.
     """
     rng = np.random.default_rng(seed)
-    honest = rng.uniform(0.02, 0.98, n)          # the true probability per patient
+    honest = rng.uniform(0.02, 0.98, n)          # Define the true probability per patient.
     truth = rng.binomial(1, honest).astype(float)
     logit = np.log(honest / (1 - honest)) * sharpness
     return 1 / (1 + np.exp(-logit)), truth
@@ -99,7 +99,7 @@ class TestViewTemperatures:
         rng = np.random.default_rng(seed)
         views = rng.choice(["AP", "PA"], n)
         truth = rng.binomial(1, 0.3, n).astype(float)
-        # AP scores deliberately sharper than PA
+        # Sharpen AP scores relative to PA.
         sharp = np.where(views == "AP", 3.0, 1.0)
         honest = np.clip(rng.normal(0.3 + 0.4 * truth, 0.15), 0.01, 0.99)
         logit = np.log(honest / (1 - honest)) * sharp
@@ -116,7 +116,7 @@ class TestViewTemperatures:
         scores, truth, views = self._by_view(n=600)
         views = views.copy()
         views[:] = "PA"
-        views[:10] = "AP"          # only ten AP patients
+        views[:10] = "AP"          # Limit the AP arm below the per-view support floor.
         temps = fit_view_temperatures(scores, truth, views)
         assert temps["AP"] == pytest.approx(fit_temperature(scores, truth))
 
@@ -133,7 +133,7 @@ class TestViewTemperatures:
         views[:200] = "AP"
         honest = rng.uniform(0.02, 0.98, n)
         truth = rng.binomial(1, honest).astype(float)
-        truth[views == "AP"] = 1.0          # AP patients all positive
+        truth[views == "AP"] = 1.0
         temps = fit_view_temperatures(honest, truth, views,
                                       min_positives=1, min_negatives=1)
         assert temps["AP"] == pytest.approx(temps["__pooled__"])
@@ -315,7 +315,7 @@ class TestFallbacksAndConvergence:
         validation, test = make_fold(seed=0), make_fold(seed=1)
         calibration = calibrate_fold(validation, LABELS, fold=0, arm="view")
         test = test.copy()
-        test.loc[test.index[:20], "view"] = "LATERAL"     # a view never fitted
+        test.loc[test.index[:20], "view"] = "LATERAL"     # Introduce a view that was never fitted.
         scored = apply_calibration(test, calibration, LABELS)
         label = LABELS[0]
         unexpected = scored.iloc[:20]
@@ -332,7 +332,7 @@ class TestFallbacksAndConvergence:
     def test_degenerate_scores_raise_rather_than_returning_a_bound(self):
         """A temperature at the search bound is not a minimum, so it is not a fit."""
         scores = np.concatenate([np.full(500, 1 - 1e-12), np.full(500, 1e-12)])
-        truth = np.concatenate([np.zeros(500), np.ones(500)])   # perfectly inverted
+        truth = np.concatenate([np.zeros(500), np.ones(500)])   # Invert truth against the scores.
         with pytest.raises(CalibrationError, match="search bound"):
             fit_temperature(scores, truth)
 

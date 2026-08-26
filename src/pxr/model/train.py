@@ -56,7 +56,7 @@ class TrainConfig:
     rotation_degrees: float = 5.0
     translate_fraction: float = 0.05
     scale_range: tuple[float, float] = (0.95, 1.05)
-    horizontal_flip: bool = False        # see module docstring: laterality
+    horizontal_flip: bool = False        # Prohibit flip; see module docstring.
     num_workers: int = 2
     seed: int = 42
 
@@ -167,10 +167,7 @@ class CheckpointProvenance:
 # Training-configuration provenance
 # --------------------------------------------------------------------------- #
 
-#: Settings that determine the trained weights. ``num_workers`` changes throughput
-#: only. ``labels`` and ``architecture`` are carried on the checkpoint's own
-#: provenance and checked by :meth:`CheckpointProvenance.assert_matches`, so they
-#: are verified there rather than twice.
+#: Settings that determine the trained weights.
 MODEL_DETERMINING: tuple[str, ...] = (
     "image_size", "batch_size", "lr", "weight_decay", "max_epochs", "patience",
     "warmup_epochs", "mixed_precision", "positive_weighting", "max_positive_weight",
@@ -217,7 +214,7 @@ def training_settings_differ(
         if name not in recorded:
             out.append(f"{name} absent from the recorded configuration")
             continue
-        # train_fold stores str(value); compare in that form.
+        # Compare as strings: train_fold stores str(value).
         now, then = str(getattr(config, name)), str(recorded[name])
         if now != then:
             out.append(f"{name} was {then}, configuration now says {now}")
@@ -469,7 +466,7 @@ def masked_bce_loss(logits, targets, pos_weight=None):
 
     observed = ~torch.isnan(targets)
     if not observed.any():
-        return logits.sum() * 0.0     # keeps the graph intact for an empty batch
+        return logits.sum() * 0.0     # Preserve the graph for an empty batch.
 
     safe = torch.nan_to_num(targets, nan=0.0)
     per_element = F.binary_cross_entropy_with_logits(
@@ -533,7 +530,7 @@ class CachedImageDataset:
         row = self.frame.iloc[idx]
         pixels = read_images(self.cache, [row["image_id"]])[0]
 
-        # uint8 [0,255] -> float [0,1], then ImageNet statistics on three channels.
+        # Normalize uint8 to [0,1], then apply ImageNet statistics on three channels.
         image = torch.from_numpy(pixels).float().div_(255.0).unsqueeze(0)
         if self._transform is not None:
             image = self._transform(image)
@@ -791,8 +788,7 @@ def train_fold(
             n_train=len(train_frame), n_val=len(val_frame),
         )
         save_checkpoint(model, provenance, directory, state=best_state)
-        # The history carries the same provenance as the checkpoint it describes, so
-        # a stale file cannot be plotted or quoted as though it were this run's.
+        # Record the checkpoint's provenance so a stale history cannot be quoted.
         history.to_frame().assign(
             site=site, fold=fold, cohort_hash=cohort_hash,
             split_fingerprint=split_fingerprint,

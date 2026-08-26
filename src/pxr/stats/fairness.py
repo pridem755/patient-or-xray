@@ -888,9 +888,7 @@ def analyse_acquisition(
     for _ in range(replicates):
         order = rng.integers(0, n, n)
         r, st, dropped = gaps(order)
-        # The raw gap is the primary estimand and is defined whether or not this
-        # resample could be standardised, so its interval is not conditioned on the
-        # secondary analysis succeeding.
+        # Preserve valid raw replicates independently of standardisation.
         if not np.isnan(r):
             raw_draws.append(r)
         if np.isnan(r) or np.isnan(st):
@@ -936,11 +934,7 @@ def analyse_acquisition(
                 "standardised estimate rests on an unstable stratification"
             )
             standardised.positivity_ok = False
-    # A replicate that yields no usable stratum at all is discarded, so the interval
-    # is a percentile of the resamples in which estimation happened to succeed. Past
-    # the same tolerance that governs partial stratum exclusion, that selection is
-    # itself a positivity failure: the population is too thin to stratify, and a
-    # narrow interval over the surviving replicates would read as precision.
+    # Treat wholesale replicate loss as a positivity failure, not a narrow interval.
     discarded = replicates - len(delta_draws)
     if discarded:
         share = discarded / max(1, replicates)
@@ -1108,7 +1102,7 @@ def two_proportion_test(
         z = (rate_b - rate_a) / se
         p_value = float(2 * norm.sf(abs(z)))
 
-    # Unpooled variance for the interval; pooled is used for the test only.
+    # Apply unpooled variance to the interval; the test uses pooled.
     se_unpooled = np.sqrt(
         rate_a * (1 - rate_a) / n_a + rate_b * (1 - rate_b) / n_b
     )

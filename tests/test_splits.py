@@ -63,10 +63,10 @@ class TestAssignment:
         """Dealing always from fold 0 would skew composition while sizes still looked even."""
         counts = np.zeros(5)
         for seed in range(40):
-            cohort = make_cohort(n=137, seed=seed)      # deliberately not divisible by 5
+            cohort = make_cohort(n=137, seed=seed)      # Choose a size indivisible by 5.
             out = assign_folds(cohort, is_training_site=True, stratify_by=STRATA, seed=seed)
             sizes = out["fold"].value_counts().reindex(range(5), fill_value=0).to_numpy()
-            counts += sizes == sizes.max()               # which folds took the remainder
+            counts += sizes == sizes.max()               # Record which folds took the remainder.
         share = counts / counts.sum()
         assert share.max() - share.min() < 0.20, f"remainder skew: {share}"
 
@@ -206,8 +206,8 @@ class TestBalanceReports:
         report = fold_balance_report(folded(n=6000), ["Cardiomegaly", "Atelectasis"],
                                      stratify_by=STRATA)
         assert len(report) == 5
-        assert "Cardiomegaly*" in report.columns    # starred: stratified on
-        assert "Atelectasis" in report.columns       # unstarred: verified only
+        assert "Cardiomegaly*" in report.columns    # Expect a star on labels stratified upon.
+        assert "Atelectasis" in report.columns       # Expect no star on labels only verified.
         assert any(c.startswith("age ") for c in report.columns)
 
     def test_uncontrolled_label_stays_close_across_folds(self):
@@ -390,7 +390,7 @@ class TestAllocationIsEnforced:
         plan = plan_validation_allocation(development, stratify_by=["g"],
                                           val_fraction=0.15, min_stratum_size=7)
         assert int(plan["n_val"].sum()) == round(len(development) * 0.15)
-        assert plan["skipped"].sum() == 200      # the tiny strata were excluded
+        assert plan["skipped"].sum() == 200      # Confirm the tiny strata were excluded.
 
     def test_impossible_allocation_raises_rather_than_returning_short(self):
         """400 strata of five: nothing is eligible, so the target cannot be met."""

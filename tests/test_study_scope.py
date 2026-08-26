@@ -77,7 +77,7 @@ class TestActiveSourceIsFreeOfRetiredDatasets:
     """Grep the executable surface, not just the imports."""
 
     ALLOWED = {
-        # label-vocabulary name and the official MIMIC filename, not datasets
+        # Allow the label vocabulary and official MIMIC filename, neither a dataset.
         "chexpert14", "mimic-cxr-2.0.0-chexpert.csv",
     }
 
@@ -96,7 +96,7 @@ class TestActiveSourceIsFreeOfRetiredDatasets:
     def test_source_modules_are_clean(self):
         offenders = {}
         for path in (REPO / "src").rglob("*.py"):
-            # prereg.py carries the required historical record; asserted separately
+            # Exempt prereg.py, whose historical record is asserted separately.
             if path.name == "prereg.py":
                 continue
             hits = self._offending(path.read_text(encoding="utf-8"))
@@ -210,11 +210,11 @@ class TestCheckpointsCannotHideChangedTrainingSettings:
         assert problems and "no training configuration recorded" in problems[0]
 
     @pytest.mark.parametrize("field,value", [
-        ("lr", 0.001),                  # different optimisation
-        ("image_size", 320),            # different input geometry
-        ("horizontal_flip", True),      # the augmentation the study prohibits
-        ("seed", 7),                    # different initialisation and shuffling
-        ("positive_weighting", False),  # different loss
+        ("lr", 0.001),                  # Change the optimisation.
+        ("image_size", 320),            # Change the input geometry.
+        ("horizontal_flip", True),      # Enable the augmentation the study prohibits.
+        ("seed", 7),                    # Change initialisation and shuffling.
+        ("positive_weighting", False),  # Change the loss.
         ("max_positive_weight", 5.0),
         ("rotation_degrees", 15.0),
         ("weight_decay", 0.1),

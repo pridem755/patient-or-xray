@@ -152,7 +152,7 @@ def fit_temperature(
 
     def negative_log_likelihood(log_t: float) -> float:
         scaled = logits / np.exp(log_t)
-        # Computed in log-space: exponentiating first overflows for confident scores.
+        # Compute in log-space; exponentiating first overflows for confident scores.
         return float(np.mean(np.logaddexp(0, scaled) - y * scaled))
 
     result = minimize_scalar(
@@ -168,8 +168,7 @@ def fit_temperature(
             "stand behind."
         )
     temperature = float(np.exp(result.x))
-    # Landing on a bound means the likelihood was still improving there, so the value
-    # is not a minimum and calibrating with it would be guesswork.
+    # Reject a temperature on the search bound: the likelihood was still improving.
     at_lower = temperature <= bounds[0] * 1.001
     at_upper = temperature >= bounds[1] * 0.999
     if at_lower or at_upper:
@@ -289,11 +288,7 @@ def select_threshold(
             raise CalibrationError(
                 f"target_sensitivity must lie in (0, 1], got {target_sensitivity}"
             )
-        # Search the observed scores rather than taking a quantile: a quantile
-        # interpolates between observations and returns a cut point no patient
-        # actually scored, so the implemented rule would not be the specified one.
-        # Among thresholds meeting the target, the highest gives the best
-        # specificity the sensitivity constraint allows.
+        # Search observed scores, not a quantile, so the cut point is one a patient scored.
         candidates = np.unique(p)
         sensitivities = (positives[:, None] >= candidates[None, :]).mean(axis=0)
         meeting = candidates[sensitivities >= target_sensitivity]
@@ -417,14 +412,13 @@ def calibrate_fold(
             except CalibrationError as exc:
                 if uncalibratable != "identity":
                     raise
-                # The pooled fit failed, so no view can be fitted either.
+                # Reject per-view fits once the pooled fit has failed.
                 per_view = {"__pooled__": 1.0}
                 result.fallbacks[label] = str(exc)
             result.temperatures[label] = per_view
             calibrated = _apply_by_view(scores, views, per_view)
 
-        # One threshold for the whole fold-label pair: the arms must differ in
-        # calibration alone, or a change in the fairness gap could not be attributed.
+        # Apply one threshold per fold-label pair so the arms differ in calibration alone.
         threshold, achieved = select_threshold(
             calibrated, truth, target_sensitivity=target_sensitivity, rule=threshold_rule
         )

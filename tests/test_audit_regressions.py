@@ -31,11 +31,7 @@ def cfg():
 class TestThinPopulationsCannotYieldACleanStandardisedResult:
     """F-03: replicates discarded wholesale must invalidate positivity."""
 
-    # A replicate is discarded only when *no* stratum retains both arms, since
-    # one-armed strata are dropped and the rest renormalised. So the fixture gives
-    # exactly one two-armed stratum, held by two patients per arm: a resample loses
-    # that stratum outright often enough to trip the gate, while the point estimate
-    # still computes from the full sample.
+    # Give one two-armed stratum so resamples lose it often enough to trip the gate.
     _PERMISSIVE = dict(min_positives=1, max_reweight_distance=1.0,
                        max_reweight_ratio=1e9)
 

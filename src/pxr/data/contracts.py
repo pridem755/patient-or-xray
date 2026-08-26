@@ -176,7 +176,7 @@ def _is_blank(series: pd.Series) -> pd.Series:
 
 def _dtype_ok(series: pd.Series, kind: str) -> bool:
     if kind == "id":
-        # Site-native identifier types are permitted; semantics are checked separately.
+        # Permit site-native identifier types; semantics are checked separately.
         return True
     if kind == "numeric":
         return pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
@@ -285,7 +285,7 @@ def check_identifiers(df: pd.DataFrame, shape: CohortShape) -> list[Violation]:
                 )
             )
 
-    # Blank identifiers are non-null but meaningless.
+    # Reject blank identifiers: non-null but meaningless.
     for col in ("patient_id", "study_id", "image_id", "site", "config_hash"):
         if col not in df.columns:
             continue
@@ -300,7 +300,7 @@ def check_identifiers(df: pd.DataFrame, shape: CohortShape) -> list[Violation]:
                 )
             )
 
-    # Relational coherence: a study must belong to exactly one patient.
+    # Verify each study belongs to exactly one patient.
     if {"patient_id", "study_id"} <= set(df.columns):
         per_study = df.groupby("study_id", observed=True)["patient_id"].nunique()
         offenders = per_study[per_study > 1]
@@ -345,7 +345,7 @@ def check_provenance(
             )
             continue
         if len(observed) == 0:
-            continue  # nullness is reported by check_columns
+            continue  # Defer nullness reporting to check_columns.
         value = observed[0]
         if expected is not None and str(value) != str(expected):
             out.append(
@@ -469,8 +469,7 @@ def check_no_finding_consistency(
     if _NO_FINDING not in df.columns:
         return out
 
-    # Equipment is excluded on both sides: a support device is hardware, not a
-    # finding, so its presence neither contradicts nor establishes No Finding.
+    # Exclude equipment from both sides: a support device is hardware, not a finding.
     disease = [
         lab for lab in observation_labels
         if lab != _NO_FINDING and lab not in _NON_PATHOLOGY and lab in df.columns
@@ -626,7 +625,7 @@ def _validate(
     obs = list(observation_labels) if observation_labels is not None else list(analysis_labels)
 
     violations = check_frame_shape(df)
-    # Duplicate column names break every column-dependent check; stop after shape.
+    # Reject duplicate column names before any column-dependent check runs.
     if not any(v.check == "frame.duplicate_columns" for v in violations):
         violations += check_columns(df, analysis_labels)
         violations += check_identifiers(df, shape)

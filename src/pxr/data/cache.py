@@ -182,7 +182,7 @@ def build_cache(
         relevant = pd.DataFrame({"key": archive_keys, "name": names})
         relevant = relevant[relevant["key"].isin(lookup)]
 
-        # One archive entry per cohort image, or the mapping is not one-to-one.
+        # Verify one archive entry per cohort image.
         per_key = relevant.groupby("key")["name"].nunique()
         ambiguous = per_key[per_key > 1]
         if len(ambiguous):
@@ -201,7 +201,7 @@ def build_cache(
                 f"{zip_path.name} (e.g. {absent}); the cache would not cover the cohort"
             )
 
-        # Stable order so a rebuild produces an identical cache.
+        # Preserve a stable order so a rebuild produces an identical cache.
         entries = relevant.sort_values("key")[["key", "name"]].to_records(index=False)
 
         staging = out_dir.parent / f".{out_dir.name}.building"
@@ -259,7 +259,7 @@ def build_cache(
             frame.to_parquet(staging / "index.parquet", index=False)
             (staging / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
-            # Promote only once everything is on disk.
+            # Promote the cache only once every shard is on disk.
             if out_dir.exists():
                 shutil.rmtree(out_dir)
             staging.replace(out_dir)

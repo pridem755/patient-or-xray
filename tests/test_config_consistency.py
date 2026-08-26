@@ -82,10 +82,7 @@ class TestModuleDefaultsMatchConfig:
         )
 
 
-#: Constants belonging to the superseded demographic-primary design. They have no
-#: configured counterpart on purpose - ``standardization.reference_mix`` is absent
-#: from the study config because the current estimand standardises to the site's own
-#: disease-positive age-band x sex distribution, not to a fixed acquisition mixture.
+#: Constants from the superseded demographic-primary design, with no configured counterpart.
 _SUPERSEDED_CONSTANTS = {"DEFAULT_REFERENCE_MIX"}
 
 
@@ -160,8 +157,7 @@ class TestStrataAgreeAcrossTheAnalysis:
         assert not (descriptive & set(cfg.inferential_sites))
 
 
-#: Config values that are documentation, not instructions to the pipeline. Each must
-#: say why, so "unused" is a deliberate classification rather than an oversight.
+#: Config values that are documentation, not instructions; each must say why.
 METADATA_ONLY: dict[str, str] = {
     "meta.study": "provenance label",
     "meta.config_version": "provenance label",
@@ -199,8 +195,7 @@ METADATA_ONLY: dict[str, str] = {
 }
 
 
-#: Values the pipeline reads by indirection, so the literal key never appears in
-#: source. Kept separate from METADATA_ONLY: these genuinely drive behaviour.
+#: Values read by indirection, so the literal key never appears in source.
 CONSUMED_INDIRECTLY: dict[str, str] = {
     "labels.observation_schema.chexpert14":
         "looked up by the value of sites.<site>.label_schema, so the schema name "
@@ -217,7 +212,7 @@ def _leaves(node, prefix=""):
             if isinstance(value, dict) and value:
                 yield from _leaves(value, path)
             else:
-                # an empty mapping is itself a leaf value, not an absent key
+                # Treat an empty mapping as a leaf value, not an absent key.
                 yield path
     return
 

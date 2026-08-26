@@ -29,8 +29,8 @@ def make_cohort(site="mimic-cxr", n=400, seed=0):
         "sex": rng.choice(["Female", "Male"], n),
         "age": rng.integers(20, 90, n).astype(float),
         "age_bin": rng.choice(["18-39", "40-59", "60-79", "80+"], n),
-        "Cardiomegaly": rng.binomial(1, 0.5, n).astype(float),   # plentiful
-        "Pneumonia": rng.binomial(1, 0.01, n).astype(float),     # rare
+        "Cardiomegaly": rng.binomial(1, 0.5, n).astype(float),   # Give ample positives.
+        "Pneumonia": rng.binomial(1, 0.01, n).astype(float),     # Give Pneumonia few positives.
         "No Finding": rng.binomial(1, 0.5, n).astype(float),
     })
 
@@ -113,7 +113,7 @@ class TestCellCounts:
     def test_counts_positives_not_patients(self):
         """Precision comes from positives; cohort size is irrelevant to the gate."""
         frame = make_cohort(n=1000)
-        counts = cell_positive_counts(frame, ["Pneumonia"])       # 1% prevalence
+        counts = cell_positive_counts(frame, ["Pneumonia"])       # Count cells for the 1% label.
         row = counts.iloc[0]
         assert row["n_a"] + row["n_b"] < 100 < len(frame)
 
@@ -274,16 +274,16 @@ class TestInferentialSites:
         without = assign_tiers(table, ["Cardiomegaly"])
         with_gate = assign_tiers(table, ["Cardiomegaly"],
                                  inferential_sites=["mimic-cxr", "site-b"])
-        assert without.iloc[0].tier == "exploratory"      # the ungated site drags it down
-        assert with_gate.iloc[0].tier == "primary"        # gated on the two that count
+        assert without.iloc[0].tier == "exploratory"      # Confirm the ungated site drags it down.
+        assert with_gate.iloc[0].tier == "primary"        # Confirm gating uses the two cells.
 
     def test_excluded_site_cells_are_still_reported(self):
         table = self._table({"Cardiomegaly": {"mimic-cxr": True, "site-b": True,
                                               "site-c": False}})
         tiers = assign_tiers(table, ["Cardiomegaly"],
                              inferential_sites=["mimic-cxr", "site-b"])
-        assert tiers.iloc[0].n_cells == 3          # all cells counted
-        assert tiers.iloc[0].n_gating_cells == 2   # only two decided the tier
+        assert tiers.iloc[0].n_cells == 3          # Expect every cell counted.
+        assert tiers.iloc[0].n_gating_cells == 2   # Expect only two cells to decide the tier.
 
     def test_failure_at_an_inferential_site_still_demotes(self):
         table = self._table({"Edema": {"mimic-cxr": False, "site-b": True,
@@ -355,7 +355,7 @@ class TestLadderRespectsInferentialSites:
 
     def test_failure_at_an_inferential_site_still_demotes(self):
         cohorts = self._cohorts()
-        cohorts["mimic-cxr"] = make_cohort("mimic-cxr", 300, seed=4)   # now thin too
+        cohorts["mimic-cxr"] = make_cohort("mimic-cxr", 300, seed=4)   # Thin the remaining site.
         _, applied = apply_coarsening_ladder(
             cohorts, ["Cardiomegaly"], self.LADDER,
             inferential_sites=["mimic-cxr", "site-b"], replicates=400, seed=0,
@@ -406,7 +406,7 @@ class TestStrataMatchTheAnalysis:
         counts = cell_positive_counts(frame, ["Cardiomegaly"],
                                       adjust_for=["age_band", "sex"])
         columns = [c for c in counts.columns if "age_band=" in c]
-        assert len(columns) == 8      # four bands x two arms
+        assert len(columns) == 8      # Expect four bands x two arms.
 
     def test_an_out_of_range_age_leaves_the_band_missing(self):
         from pxr.stats.power import add_age_band

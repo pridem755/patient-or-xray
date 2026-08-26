@@ -77,9 +77,7 @@ def render_analysis_plan(
     thresh = cfg.analysis["threshold_rule"]
     boot = cfg.analysis["bootstrap"]
 
-    # The frozen design promises a tier-sensitivity analysis, so a plan rendered
-    # without one is not the plan the study committed to. Rendering it silently
-    # would let an incomplete preregistration be tagged as complete.
+    # Reject a plan missing the tier-sensitivity analysis the frozen design promises.
     if require_sensitivity and (sensitivity is None or sensitivity.empty):
         raise PreregError(
             "the tier-sensitivity table is missing, so the analysis plan cannot be "

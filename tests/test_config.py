@@ -113,7 +113,7 @@ class TestValidation:
 
     def test_label_unreachable_from_the_site_rejected(self, tmp_path, raw):
         """A label the schema cannot supply is a silent-empty-column trap."""
-        raw["labels"]["analysis"].append("Emphysema")  # absent from chexpert14
+        raw["labels"]["analysis"].append("Emphysema")  # Add a label absent from chexpert14.
         with pytest.raises(ConfigError, match="cannot supply analysis label"):
             load_config(write(tmp_path, raw))
 
@@ -176,9 +176,7 @@ class TestValidation:
 class TestPathsAndNaming:
     def test_drive_path_resolves_under_root(self):
         cfg = load_config(REAL)
-        # Compare path components, not a "/"-joined string suffix: the config uses
-        # POSIX separators but Path renders with the host separator, so the string
-        # form of this path differs on Windows.
+        # Compare path components: the config uses POSIX separators, Path the host's.
         assert cfg.drive_path("cohorts").parts[-3:] == ("patient-or-xray", "data", "cohorts")
 
     def test_unknown_path_key_raises(self):
@@ -212,7 +210,7 @@ class TestNewValidations:
 
     def test_age_threshold_outside_eligible_range_rejected(self, tmp_path, raw):
         """A threshold at the boundary leaves one side of the contrast empty."""
-        raw["demographics"]["primary_age_threshold"] = 15   # below cohort.age_min
+        raw["demographics"]["primary_age_threshold"] = 15   # Set a threshold below cohort.age_min.
         with pytest.raises(ConfigError, match="primary_age_threshold"):
             load_config(write(tmp_path, raw))
 

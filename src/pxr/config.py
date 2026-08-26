@@ -366,8 +366,7 @@ def _validate(data: dict) -> None:
     if len(set(analysis)) != len(analysis):
         raise ConfigError("labels.analysis contains duplicates")
 
-    # Every analysis label must be reachable from every site's observation schema,
-    # either natively or through that schema's harmonisation map.
+    # Verify every analysis label resolves through each site's observation schema.
     schemas = labels.get("observation_schema") or {}
     harmon = labels.get("harmonisation") or {}
     for site, spec in data["sites"].items():
@@ -404,9 +403,7 @@ def _validate(data: dict) -> None:
         raise ConfigError(
             f"age_bins.edges starts at {edges[0]} but cohort.age_min is {age_min}"
         )
-    # Bins are half-open [lo, hi), so the final edge must exceed age_max or a
-    # patient at exactly age_max would pass the age filter and then fall outside
-    # every bin - silently vanishing from age-stratified analyses.
+    # Enforce a final edge above age_max so no retained patient falls outside a bin.
     if age_max is not None and edges[-1] <= age_max:
         raise ConfigError(
             f"age_bins.edges ends at {edges[-1]}, which does not cover cohort.age_max "
@@ -497,10 +494,7 @@ def _validate(data: dict) -> None:
         raise ConfigError(
             f"analysis.exposure_levels must name exactly two levels, got {levels}"
         )
-    # cohort.allowed_views decides which images are eligible; analysis.exposure_levels
-    # decides which arms are contrasted. They describe the same exposure, so a
-    # disagreement would either analyse an arm the cohort excluded or retain images
-    # no arm claims.
+    # Enforce one exposure definition: eligible views and contrasted arms must agree.
     allowed = data.get("cohort", {}).get("allowed_views")
     if exposure == "view" and allowed is not None and levels:
         if {str(v).strip().upper() for v in allowed} != {str(v).strip().upper() for v in levels}:

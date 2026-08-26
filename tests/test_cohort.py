@@ -94,7 +94,7 @@ class TestMIMIC:
                 mimic_label_row(10, 100, Cardiomegaly=1.0),
                 mimic_label_row(11, 200, No_Finding=1.0),
                 mimic_label_row(12, 300, No_Finding=1.0),
-                # subject 13 / study 400 deliberately unlabelled -> join attrition
+                # Leave subject 13 / study 400 unlabelled to exercise join attrition.
             ],
             patients=[
                 {"subject_id": s, "gender": "F", "anchor_age": 50, "anchor_year": 2015}
@@ -137,7 +137,7 @@ class TestMIMIC:
     def test_age_derived_from_anchor_and_study_year(self, cfg_mimic, tmp_path):
         self._write(tmp_path)
         c = build_cohort("mimic-cxr", cfg_mimic, tmp_path, image_manifest=["i1"]).cohort
-        assert c.iloc[0]["age"] == 51.0     # anchor 50 in 2015, study in 2016
+        assert c.iloc[0]["age"] == 51.0     # Verify age from anchor 50 in 2015.
 
     def test_join_attrition_recorded_with_projection_breakdown(self, cfg_mimic, tmp_path):
         self._write(tmp_path)

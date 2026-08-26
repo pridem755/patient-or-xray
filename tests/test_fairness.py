@@ -229,13 +229,13 @@ class TestPositivity:
                                              max_reweight_distance=0.30)
         assert not ok
         assert "reweighted to" in note
-        assert (detail.n_positive > 100).any()      # not a sparsity problem
+        assert (detail.n_positive > 100).any()      # Confirm the failure is not driven by sparsity.
 
     def test_detail_reports_observed_shares(self):
         _, _, detail = positivity_report(synth(n=20000), LABEL, "age_group", AGE)
         assert {"level", "view", "n_positive", "observed_share",
                 "reference_weight", "reweight_distance"} <= set(detail.columns)
-        assert len(detail) == 4      # two groups x two views
+        assert len(detail) == 4      # Expect two groups x two views.
 
 
 class TestInteraction:
@@ -486,8 +486,8 @@ class TestIsItThePatientOrTheXray:
         frame = acquisition_cohort(
             lambda ap, old, age: np.where(ap, 0.24, 0.16) + 0.002 * (age - 18))
         result = analyse_acquisition(frame, LABEL, replicates=500)
-        assert result.standardised.delta > 0.01           # demography explains some
-        assert result.standardised.gap_standardised > 0.05  # acquisition remains
+        assert result.standardised.delta > 0.01           # Confirm demography explains part.
+        assert result.standardised.gap_standardised > 0.05  # Confirm a gap remains.
 
     def test_no_effect_gives_no_gap(self):
         from pxr.stats.fairness import analyse_acquisition
@@ -567,9 +567,9 @@ class TestDemographicSupport:
                 & (rng.random(len(frame)) < 0.90))
         ok, note, detail = demographic_support(frame[~drop], LABEL)
         thin = detail[(detail.arm == "AP") & detail.stratum.str.startswith("18-39")]
-        assert (thin.n_positive >= 10).all()                  # passes the count floor
-        assert (thin.reweight_distance < 0.30).all()          # passes the absolute bound
-        assert not ok and "multiplied" in note                # caught by the ratio
+        assert (thin.n_positive >= 10).all()                  # Confirm the count floor passes.
+        assert (thin.reweight_distance < 0.30).all()          # Confirm the absolute bound passes.
+        assert not ok and "multiplied" in note                # Confirm the ratio rule catches it.
 
     def test_detail_reports_shares_and_ratios(self):
         from pxr.stats.fairness import demographic_support
@@ -597,7 +597,7 @@ class TestReferenceDistribution:
         frame = acquisition_cohort(lambda ap, old, age: np.full(len(ap), 0.2))
         reference = reference_distribution(frame, LABEL)
         assert abs(reference.sum() - 1.0) < 1e-9
-        assert len(reference) == 8          # four age bands x two sexes
+        assert len(reference) == 8          # Expect four age bands x two sexes.
 
     def test_empty_cohort_gives_an_empty_reference(self):
         from pxr.stats.fairness import reference_distribution

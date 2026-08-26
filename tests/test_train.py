@@ -51,7 +51,7 @@ def frame():
     }
     for label in LABELS:
         values = rng.binomial(1, 0.35, 60).astype(float)
-        values[rng.random(60) < 0.15] = np.nan      # unrecorded labels
+        values[rng.random(60) < 0.15] = np.nan      # Mark 15% of labels unrecorded.
         data[label] = values
     return pd.DataFrame(data)
 
@@ -105,8 +105,8 @@ class TestMaskedLoss:
     def test_positive_weight_raises_the_cost_of_missed_positives(self):
         import torch
 
-        logits = torch.full((8, 1), -3.0)          # confident negatives
-        targets = torch.ones(8, 1)                  # all actually positive
+        logits = torch.full((8, 1), -3.0)          # Predict confident negatives.
+        targets = torch.ones(8, 1)                  # Make every target positive.
         plain = float(masked_bce_loss(logits, targets))
         weighted = float(masked_bce_loss(logits, targets, torch.tensor([5.0])))
         assert weighted > plain
@@ -115,8 +115,8 @@ class TestMaskedLoss:
 class TestPositiveWeights:
     def test_rare_labels_get_larger_weights(self):
         labels = np.zeros((1000, 2))
-        labels[:500, 0] = 1        # 50% prevalence
-        labels[:10, 1] = 1         # 1% prevalence
+        labels[:500, 0] = 1        # Set label 0 to 50% prevalence.
+        labels[:10, 1] = 1         # Set label 1 to 1% prevalence.
         weights = positive_weights(labels)
         assert weights[1] > weights[0]
 
@@ -150,7 +150,7 @@ class TestPositiveWeights:
     def test_weighting_never_penalises_a_common_label(self):
         """Weighting raises the cost of missing rare positives; it must not lower it."""
         labels = np.zeros((1000, 1))
-        labels[:900] = 1.0          # 90% positive
+        labels[:900] = 1.0          # Set 90% of labels positive.
         assert positive_weights(labels)[0] >= 1.0
 
     def test_a_floored_weight_still_trains_the_label(self):
