@@ -181,17 +181,22 @@ class TestLegacyDeltaGap:
 
 
 class TestVerdict:
+    """The verdict reads the interval on ``|std| - |raw|``, not on ``delta``."""
+
     def _result(self, low, high):
         from pxr.stats.fairness import StandardisedGap
         return StandardisedGap(label=LABEL, site="s", stratum="age_group",
                                gap_raw=0.05, gap_standardised=0.02, delta=0.03,
-                               delta_ci_low=low, delta_ci_high=high)
+                               delta_ci_low=0.01, delta_ci_high=0.05,
+                               magnitude_change=-0.03,
+                               magnitude_ci_low=low, magnitude_ci_high=high)
 
-    def test_interval_above_zero_is_attenuation(self):
-        assert self._result(0.01, 0.05).verdict == "demographic_attenuation"
+    def test_interval_below_zero_is_attenuation(self):
+        """Standardisation shrank the gap, whichever arm was worse."""
+        assert self._result(-0.05, -0.01).verdict == "demographic_attenuation"
 
-    def test_interval_below_zero_is_masking(self):
-        assert self._result(-0.05, -0.01).verdict == "demographic_masking"
+    def test_interval_above_zero_is_masking(self):
+        assert self._result(0.01, 0.05).verdict == "demographic_masking"
 
     def test_tight_interval_around_zero_is_independence(self):
         assert self._result(-0.01, 0.01).verdict == "demographically_robust"
@@ -199,6 +204,9 @@ class TestVerdict:
     def test_wide_interval_around_zero_is_inconclusive_not_independence(self):
         """A null result and an uninformative one are different findings."""
         assert self._result(-0.15, 0.15).verdict == "inconclusive"
+
+    def test_a_missing_magnitude_interval_is_not_estimated(self):
+        assert self._result(float("nan"), float("nan")).verdict == "not estimated"
 
 
 class TestPositivity:
@@ -316,7 +324,9 @@ class TestEquivalence:
         from pxr.stats.fairness import StandardisedGap
         return StandardisedGap(label=LABEL, site="s", stratum="age_group",
                                gap_raw=0.05, gap_standardised=0.02, delta=0.03,
-                               delta_ci_low=low, delta_ci_high=high,
+                               delta_ci_low=0.01, delta_ci_high=0.05,
+                               magnitude_change=-0.03,
+                               magnitude_ci_low=low, magnitude_ci_high=high,
                                equivalence_margin=margin)
 
     def test_interval_inside_the_margin_is_independence(self):
@@ -327,8 +337,8 @@ class TestEquivalence:
         assert self._result(-0.06, 0.04).verdict == "inconclusive"
 
     def test_a_narrow_interval_away_from_zero_is_not_independence(self):
-        """The old width rule would have called this independence; it is attenuation."""
-        assert self._result(0.035, 0.045).verdict == "demographic_attenuation"
+        """The old width rule would have called this independence; it is masking."""
+        assert self._result(0.035, 0.045).verdict == "demographic_masking"
 
     def test_narrow_but_offset_interval_touching_zero_is_inconclusive(self):
         assert self._result(-0.001, 0.045).verdict == "inconclusive"

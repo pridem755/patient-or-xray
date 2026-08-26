@@ -224,9 +224,13 @@ analysis:
       - demote_label_to_exploratory
       - report_descriptively_only
     baseline_sensitivity_grid: [0.10, 0.20, 0.30, 0.40]
-  outcomes:                                
-    demographic_attenuation: delta_gap > 0     
-    demographic_masking: delta_gap < 0        
+  outcomes:
+    # Read from the change in disparity magnitude, not the sign of delta_gap. The
+    # two agree only where gap_raw > 0; under a negative raw gap the sign rule
+    # reports an attenuation as a masking.
+    magnitude_change: abs(gap_standardised) - abs(gap_raw)
+    demographic_attenuation: magnitude_change_ci_high < 0
+    demographic_masking: magnitude_change_ci_low > 0
     independence_margin: 0.02
     independence_margin_sensitivity: [0.01, 0.02, 0.05]
   positivity:

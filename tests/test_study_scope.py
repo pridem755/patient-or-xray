@@ -345,3 +345,58 @@ class TestTrainingHistoryCarriesItsProvenance:
         text = chr(10).join("".join(c["source"]) for c in cells)
         assert "history_provenance_differs" in text
         assert "refusing to plot a history" in text
+
+
+class TestNotebooksCompile:
+    """Every notebook cell must compile.
+
+    ``ast.parse`` accepts a repeated keyword argument; only ``compile`` rejects it.
+    A presence check on the argument name cannot tell one occurrence from two, which
+    is how ``train_config=train_cfg, train_config=train_cfg`` reached three notebooks
+    and left the pipeline unrunnable from notebook 06 onward.
+    """
+
+    @staticmethod
+    def _without_magics(source: str) -> str:
+        lines = []
+        for line in source.split("\n"):
+            stripped = line.lstrip()
+            lines.append(" " * (len(line) - len(stripped)) + "pass"
+                         if stripped.startswith(("!", "%")) else line)
+        return "\n".join(lines)
+
+    def test_every_code_cell_compiles(self):
+        offenders = []
+        for path in sorted((REPO / "notebooks").glob("*.ipynb")):
+            cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+            code = [c for c in cells if c["cell_type"] == "code"]
+            for index, cell in enumerate(code):
+                try:
+                    compile(self._without_magics("".join(cell["source"])),
+                            f"{path.name}:{index}", "exec")
+                except SyntaxError as exc:
+                    offenders.append(f"{path.name} cell {index}: {exc.msg}")
+        assert not offenders, f"notebook cells do not compile: {offenders}"
+
+    def test_no_load_checkpoint_call_repeats_an_argument(self):
+        offenders = []
+        for path in sorted((REPO / "notebooks").glob("*.ipynb")):
+            cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+            text = chr(10).join("".join(c["source"]) for c in cells
+                                if c["cell_type"] == "code")
+            for match in re.finditer(r"load_checkpoint\(", text):
+                segment, depth, end = text[match.start():], 0, 0
+                for i, ch in enumerate(segment):
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = i
+                            break
+                call = segment[:end + 1]
+                names = re.findall(r"[(,]\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", call)
+                repeated = {n for n in names if names.count(n) > 1}
+                if repeated:
+                    offenders.append(f"{path.name}: {sorted(repeated)}")
+        assert not offenders, f"repeated keyword arguments: {offenders}"

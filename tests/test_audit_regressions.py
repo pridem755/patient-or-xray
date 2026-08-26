@@ -14,7 +14,11 @@ import pytest
 from pxr.config import load_config
 from pxr.data.cohort import CohortBuildError, _derive_no_finding, apply_uncertain_policy
 from pxr.data.splits import SplitError, assign_folds
-from pxr.stats.fairness import add_age_band, analyse_acquisition
+from pxr.stats.fairness import (
+    StandardisedGap,
+    add_age_band,
+    analyse_acquisition,
+)
 
 LABEL = "Cardiomegaly"
 
@@ -201,3 +205,118 @@ class TestFoldAssignmentRefusesAnAmbiguousIndex:
         out = assign_folds(frame, is_training_site=True, stratify_by=["view", "sex"],
                            n_folds=5, seed=42)
         assert sorted(out["fold"].unique()) == [0, 1, 2, 3, 4]
+
+
+def _standardised(raw, std, low, high, margin=0.02):
+    """A StandardisedGap carrying a chosen magnitude-change interval."""
+    return StandardisedGap(
+        label=LABEL, site="mimic-cxr", stratum="view",
+        gap_raw=raw, gap_standardised=std, delta=raw - std,
+        delta_ci_low=(raw - std) - 0.004, delta_ci_high=(raw - std) + 0.004,
+        magnitude_change=abs(std) - abs(raw),
+        magnitude_ci_low=low, magnitude_ci_high=high,
+        equivalence_margin=margin,
+    )
+
+
+class TestVerdictReadsMagnitudeNotSign:
+    """F-18: attenuation and masking must not depend on the sign of the raw gap.
+
+    The verdict previously keyed on ``delta = Gap_raw - Gap_standardised``. That
+    agrees with the change in disparity magnitude only when the raw gap is positive,
+    so a negative raw gap - which is what MIMIC shows - reported an attenuation as a
+    masking and vice versa.
+    """
+
+    @pytest.mark.parametrize("raw, std", [(0.10, 0.04), (-0.10, -0.04)])
+    def test_shrinking_the_disparity_is_attenuation_either_way(self, raw, std):
+        gap = _standardised(raw, std, -0.070, -0.050)
+        assert gap.magnitude_change == pytest.approx(-0.06)
+        assert gap.verdict == "demographic_attenuation"
+
+    @pytest.mark.parametrize("raw, std", [(0.04, 0.10), (-0.04, -0.10)])
+    def test_growing_the_disparity_is_masking_either_way(self, raw, std):
+        gap = _standardised(raw, std, 0.050, 0.070)
+        assert gap.magnitude_change == pytest.approx(0.06)
+        assert gap.verdict == "demographic_masking"
+
+    def test_robust_needs_the_whole_interval_inside_the_margin(self):
+        assert _standardised(0.10, 0.10, -0.010, 0.010).verdict == (
+            "demographically_robust")
+
+    def test_an_interval_covering_zero_but_wider_than_the_margin_is_inconclusive(self):
+        assert _standardised(0.10, 0.10, -0.30, 0.30).verdict == "inconclusive"
+
+    def test_a_missing_interval_is_not_estimated(self):
+        assert _standardised(0.10, 0.04, float("nan"), float("nan")).verdict == (
+            "not estimated")
+
+
+class TestRelabellingTheExposureDoesNotChangeTheVerdict:
+    """F-18: swapping AP and PA negates the gaps but not the magnitude change."""
+
+    def _frame(self):
+        rng = np.random.default_rng(5)
+        rows = []
+        for n, view, band, fnr in ((700, "PA", "40-59", 0.20), (200, "PA", "80+", 0.30),
+                                   (200, "AP", "40-59", 0.30), (700, "AP", "80+", 0.40)):
+            for _ in range(n):
+                rows.append({"view": view, "age_band": band, "sex": "Female",
+                             f"{LABEL}_true": 1,
+                             f"{LABEL}_predicted": 0 if rng.random() < fnr else 1})
+        return pd.DataFrame(rows)
+
+    def test_gaps_negate_but_magnitude_and_verdict_are_preserved(self):
+        frame = self._frame()
+        flipped = frame.assign(view=frame["view"].map({"AP": "PA", "PA": "AP"}))
+        kwargs = dict(levels=("PA", "AP"), replicates=1500, seed=42)
+        a = analyse_acquisition(frame, LABEL, **kwargs).standardised
+        b = analyse_acquisition(flipped, LABEL, **kwargs).standardised
+
+        assert a.gap_raw == pytest.approx(-b.gap_raw)
+        assert a.gap_standardised == pytest.approx(-b.gap_standardised)
+        assert a.magnitude_change == pytest.approx(b.magnitude_change)
+        assert a.verdict == b.verdict
+
+    def test_the_old_sign_rule_would_have_flipped(self):
+        """The bug this pins: delta changes sign under relabelling, magnitude does not."""
+        frame = self._frame()
+        flipped = frame.assign(view=frame["view"].map({"AP": "PA", "PA": "AP"}))
+        kwargs = dict(levels=("PA", "AP"), replicates=1500, seed=42)
+        a = analyse_acquisition(frame, LABEL, **kwargs).standardised
+        b = analyse_acquisition(flipped, LABEL, **kwargs).standardised
+        assert np.sign(a.delta) == -np.sign(b.delta)
+
+
+class TestPrimaryIntervalSurvivesAFailedStandardisation:
+    """F-19: the raw AP-PA interval must not be conditioned on the secondary stage.
+
+    Every stratum here sits in exactly one arm, so standardisation is never
+    identifiable; the raw contrast is unaffected and strongly significant.
+    """
+
+    def _frame(self):
+        rng = np.random.default_rng(3)
+        rows = []
+        for n, view, band, sex, fnr in ((400, "PA", "60-79", "Female", 0.40),
+                                        (400, "PA", "80+", "Male", 0.40),
+                                        (400, "AP", "18-39", "Female", 0.10),
+                                        (400, "AP", "40-59", "Male", 0.10)):
+            for _ in range(n):
+                rows.append({"view": view, "age_band": band, "sex": sex,
+                             f"{LABEL}_true": 1,
+                             f"{LABEL}_predicted": 0 if rng.random() < fnr else 1})
+        return pd.DataFrame(rows)
+
+    def test_raw_interval_is_estimated_and_excludes_zero(self):
+        result = analyse_acquisition(self._frame(), LABEL, levels=("PA", "AP"),
+                                     replicates=1000, seed=42)
+        assert not np.isnan(result.raw.ci_low)
+        assert not np.isnan(result.raw.ci_high)
+        assert result.raw.significant
+
+    def test_the_standardised_stage_still_reports_its_own_failure(self):
+        result = analyse_acquisition(self._frame(), LABEL, levels=("PA", "AP"),
+                                     replicates=1000, seed=42)
+        assert not result.standardised.positivity_ok
+        assert result.standardised.verdict == "not estimated"

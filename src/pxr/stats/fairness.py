@@ -100,6 +100,9 @@ class StandardisedGap:
     delta: float
     delta_ci_low: float = float("nan")
     delta_ci_high: float = float("nan")
+    magnitude_change: float = float("nan")
+    magnitude_ci_low: float = float("nan")
+    magnitude_ci_high: float = float("nan")
     raw_ci: tuple[float, float] = (float("nan"), float("nan"))
     standardised_ci: tuple[float, float] = (float("nan"), float("nan"))
     positivity_ok: bool = True
@@ -116,26 +119,29 @@ class StandardisedGap:
     def verdict(self) -> str:
         """Which pre-specified outcome the interval supports.
 
+        Read from ``|Gap_standardised| - |Gap_raw|``, the change in disparity
+        *magnitude*, not from the sign of ``delta``. The two agree only when the raw
+        gap is positive: with a negative raw gap, standardisation that shrinks the
+        disparity raises ``delta``, so a sign rule reports masking for an attenuation.
+
         ``demographically_robust`` requires the whole interval to lie within the
         equivalence margin, not merely to cover zero. An interval covering zero
         establishes only that a shift was not detected - compatible with a substantial
-        one the study lacked power to find. Judging it by interval *width* would be
-        worse still: a narrow interval centred at +0.04 is a precisely estimated
-        attenuation, not an absence of one.
+        one the study lacked power to find.
 
         The label says the disparity survived adjustment for measured age and sex. It
         does not say the disparity is caused by acquisition: AP imaging also marks
         severity, positioning, equipment and care setting, none of which are adjusted
         here.
         """
-        if np.isnan(self.delta_ci_low):
+        if np.isnan(self.magnitude_ci_low) or np.isnan(self.magnitude_ci_high):
             return "not estimated"
-        if self.delta_ci_low > 0:
+        if self.magnitude_ci_high < 0:
             return "demographic_attenuation"
-        if self.delta_ci_high < 0:
+        if self.magnitude_ci_low > 0:
             return "demographic_masking"
-        inside = (self.delta_ci_low >= -self.equivalence_margin
-                  and self.delta_ci_high <= self.equivalence_margin)
+        inside = (self.magnitude_ci_low >= -self.equivalence_margin
+                  and self.magnitude_ci_high <= self.equivalence_margin)
         return "demographically_robust" if inside else "inconclusive"
 
     def as_row(self) -> dict:
@@ -147,7 +153,11 @@ class StandardisedGap:
             "std_ci_low": self.standardised_ci[0],
             "std_ci_high": self.standardised_ci[1],
             "delta": self.delta, "delta_ci_low": self.delta_ci_low,
-            "delta_ci_high": self.delta_ci_high, "verdict": self.verdict,
+            "delta_ci_high": self.delta_ci_high,
+            "magnitude_change": self.magnitude_change,
+            "magnitude_ci_low": self.magnitude_ci_low,
+            "magnitude_ci_high": self.magnitude_ci_high,
+            "verdict": self.verdict,
             "positivity_ok": self.positivity_ok, "positivity_note": self.positivity_note,
             "equivalence_margin": self.equivalence_margin,
             "usable_replicates": self.usable_replicates,
@@ -515,18 +525,18 @@ def _legacy_delta_gap(
     rng = np.random.default_rng(seed)
     n_positive = arrays["n"]
 
-    raw_draws, std_draws, delta_draws = [], [], []
+    raw_draws, std_draws, delta_draws, magnitude_draws = [], [], [], []
     discarded = 0
     for _ in range(replicates):
         order = rng.integers(0, n_positive, n_positive)
         r, st = _gaps_from_arrays(arrays, order, reference)
-    
         if np.isnan(r) or np.isnan(st):
             discarded += 1
             continue
         raw_draws.append(r)
         std_draws.append(st)
         delta_draws.append(r - st)
+        magnitude_draws.append(abs(st) - abs(r))
 
     def interval(draws: list[float]) -> tuple[float, float]:
         if len(draws) < 100:
@@ -535,11 +545,14 @@ def _legacy_delta_gap(
         return float(np.percentile(draws, low)), float(np.percentile(draws, high))
 
     delta_low, delta_high = interval(delta_draws)
+    magnitude_low, magnitude_high = interval(magnitude_draws)
     truth = f"{label}_true"
     return StandardisedGap(
         label=label, site=site, stratum=stratum,
         gap_raw=raw, gap_standardised=standardised, delta=raw - standardised,
         delta_ci_low=delta_low, delta_ci_high=delta_high,
+        magnitude_change=abs(standardised) - abs(raw),
+        magnitude_ci_low=magnitude_low, magnitude_ci_high=magnitude_high,
         raw_ci=interval(raw_draws), standardised_ci=interval(std_draws),
         positivity_ok=ok, positivity_note=note,
         equivalence_margin=equivalence_margin,
@@ -782,10 +795,11 @@ def analyse_acquisition(
     1. ``Gap_raw = FNR_AP − FNR_PA`` — do AP films miss more disease?
     2. ``Gap_standardised`` — the same difference with both arms reweighted to the
        site's own demographic distribution, so they are comparable on age and sex.
-    3. ``ΔGap = Gap_raw − Gap_standardised`` — how much the observed AP-PA
-       disparity changes once measured age and sex composition is equalised.
-       Severity, mobility, positioning, equipment and care setting are
-       unmeasured, so this does not establish acquisition causality.
+    3. ``ΔGap = Gap_raw − Gap_standardised`` — the signed shift, retained for
+       continuity, and ``|Gap_standardised| − |Gap_raw|``, the change in
+       disparity *magnitude*, which is what the verdict reads. Severity,
+       mobility, positioning, equipment and care setting are unmeasured, so
+       neither establishes acquisition causality.
 
     One patient-level bootstrap serves all three, so the correlation between the
     raw and standardised gaps reaches the interval on their difference. Each
@@ -869,17 +883,22 @@ def analyse_acquisition(
 
     rng = np.random.default_rng(seed)
     n = len(missed)
-    raw_draws, std_draws, delta_draws = [], [], []
+    raw_draws, std_draws, delta_draws, magnitude_draws = [], [], [], []
     replicates_with_dropped = 0
     for _ in range(replicates):
         order = rng.integers(0, n, n)
         r, st, dropped = gaps(order)
+        # The raw gap is the primary estimand and is defined whether or not this
+        # resample could be standardised, so its interval is not conditioned on the
+        # secondary analysis succeeding.
+        if not np.isnan(r):
+            raw_draws.append(r)
         if np.isnan(r) or np.isnan(st):
             continue
         replicates_with_dropped += bool(dropped)
-        raw_draws.append(r)
         std_draws.append(st)
         delta_draws.append(r - st)
+        magnitude_draws.append(abs(st) - abs(r))
 
     def interval(draws: list[float]) -> tuple[float, float]:
         if len(draws) < 100:
@@ -889,12 +908,15 @@ def analyse_acquisition(
 
     raw_estimate.ci_low, raw_estimate.ci_high = interval(raw_draws)
     delta_low, delta_high = interval(delta_draws)
+    magnitude_low, magnitude_high = interval(magnitude_draws)
 
     standardised = StandardisedGap(
         label=label, site=site, stratum=view_col,
         gap_raw=raw_point, gap_standardised=std_point,
         delta=raw_point - std_point,
         delta_ci_low=delta_low, delta_ci_high=delta_high,
+        magnitude_change=abs(std_point) - abs(raw_point),
+        magnitude_ci_low=magnitude_low, magnitude_ci_high=magnitude_high,
         raw_ci=interval(raw_draws), standardised_ci=interval(std_draws),
         positivity_ok=ok, positivity_note=note,
         equivalence_margin=equivalence_margin,
