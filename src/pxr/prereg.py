@@ -276,13 +276,17 @@ patients pooled across views. The gap is recomputed under that common distributi
 
     ΔGap = Gap_raw − Gap_standardised
 
-| ΔGap | outcome | reading |
-|---|---|---|
-| > 0 | `demographic_attenuation` | shrinks once arms carry the same age and sex |
-| ≈ 0 | `demographically_robust` | persists after demographic standardisation |
-| < 0 | `demographic_masking` | the demographic mixture concealed a larger disparity |
+The verdict reads the change in magnitude, |Gap_standardised| − |Gap_raw|, not the sign
+of ΔGap: the two agree only where Gap_raw > 0.
 
-All three are pre-specified and publishable. None is the hoped-for result.
+| interval on the change in magnitude | outcome | reading |
+|---|---|---|
+| wholly below zero | `demographic_attenuation` | shrinks once arms carry the same age and sex |
+| inside the margin, covering zero | `demographically_robust` | persists after standardisation |
+| wholly above zero | `demographic_masking` | the demographic mixture concealed a larger disparity |
+| covers zero, wider than the margin | `inconclusive` | a substantial shift is not excluded |
+
+All are pre-specified and publishable. None is the hoped-for result.
 
 **The names claim only what the adjustment supports.** Only *measured* age and sex are
 standardised, so an attenuating gap shows that measured demographic composition

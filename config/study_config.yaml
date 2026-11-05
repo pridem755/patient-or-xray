@@ -22,6 +22,7 @@ paths:
   analysis: outputs/analysis
   figures: outputs/figures
   tables: outputs/tables
+  posthoc: outputs/posthoc
   local_scratch: /content/scratch         
 
 # -----------------------------------------------------------------------------
@@ -242,3 +243,24 @@ analysis:
     max_dropped_share: 0.05
   interaction:
     min_events_per_cell: 10
+
+# -----------------------------------------------------------------------------
+# Post hoc analyses
+# -----------------------------------------------------------------------------
+# Outside every HASH_SCOPES section, so nothing here moves a scoped hash. These are
+# post hoc additions, kept apart from the prespecified analysis section.
+posthoc:
+  sensitivity_targets: [0.85, 0.90, 0.95]
+  auroc_bootstrap_replicates: 2000
+  # Patients per fold re-scored from each checkpoint; 0 skips the check. Tolerance is on
+  # probabilities, wide enough for mixed precision and far below a wrong patient's score.
+  rescore_patients_per_fold: 64
+  rescore_tolerance: 0.01
+  # Filled once the manuscript's artifacts are located; null means the current hash.
+  source_hashes:
+    cohort: null
+    split: null
+    model: null
+    analysis: null
+  # The five diseases as named in the manuscript, for the Holm family check only.
+  manuscript_primary_labels: null

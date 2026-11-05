@@ -22,6 +22,7 @@ from pxr.model.train import (
     masked_bce_loss,
     positive_weights,
     predict,
+    rescore_difference,
     train_fold,
 )
 
@@ -268,6 +269,45 @@ class TestTrainFold:
                                 site="test", fold=0, progress=lambda _: None)
         scores = [e.val_macro_auroc for e in history.epochs]
         assert history.best_val_macro_auroc == pytest.approx(max(scores))
+
+
+class TestRescoreDifference:
+    """A real network on real cached pixels, so the check is not only ever stubbed."""
+
+    def scored(self, frame, cache, config):
+        model = build_model("densenet121", len(LABELS), pretrained=False)
+        return model, predict(model, frame, cache, config)
+
+    def test_saved_scores_from_this_model_agree(self, frame, cache, config):
+        model, saved = self.scored(frame.iloc[:24], cache, config)
+        gap = rescore_difference(model, saved, frame, cache, config, n=16)
+        assert gap < 1e-5
+
+    def test_scores_filed_under_other_patients_disagree(self, frame, cache, config):
+        model, saved = self.scored(frame.iloc[:24], cache, config)
+        honest = rescore_difference(model, saved, frame, cache, config, n=16)
+        moved = saved.assign(patient_id=saved["patient_id"].to_numpy()[::-1])
+        assert rescore_difference(model, moved, frame, cache, config, n=16) > honest + 1e-5
+
+    def test_the_image_comes_from_the_cohort_not_the_score_file(self, frame, cache, config):
+        model, saved = self.scored(frame.iloc[:24], cache, config)
+        honest = rescore_difference(model, saved, frame, cache, config, n=16)
+        forged = saved.assign(image_id=saved["image_id"].to_numpy()[::-1])
+        assert rescore_difference(model, forged, frame, cache, config, n=16) == honest
+
+    def test_another_models_scores_disagree(self, frame, cache, config):
+        model, _ = self.scored(frame.iloc[:24], cache, config)
+        _, other = self.scored(frame.iloc[:24], cache, config)
+        assert rescore_difference(model, other, frame, cache, config, n=16) > 1e-5
+
+    def test_a_patient_outside_the_cohort_refuses(self, frame, cache, config):
+        model, saved = self.scored(frame.iloc[:24], cache, config)
+        with pytest.raises(TrainError, match="cohort rows"):
+            rescore_difference(model, saved.assign(patient_id="stranger"), frame, cache, config)
+
+    def test_a_file_smaller_than_the_sample_is_scored_whole(self, frame, cache, config):
+        model, saved = self.scored(frame.iloc[:5], cache, config)
+        assert rescore_difference(model, saved, frame, cache, config, n=64) < 1e-5
 
 
 class TestPredict:

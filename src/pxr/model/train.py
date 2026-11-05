@@ -22,6 +22,7 @@ __all__ = [
     "macro_auroc",
     "train_fold",
     "predict",
+    "rescore_difference",
     "CheckpointProvenance",
     "save_checkpoint",
     "load_checkpoint",
@@ -799,6 +800,43 @@ def train_fold(
         )
 
     return model, history
+
+
+def rescore_difference(
+    model,
+    saved: pd.DataFrame,
+    cohort: pd.DataFrame,
+    cache_index,
+    config: TrainConfig,
+    *,
+    n: int = 64,
+    seed: int = 42,
+    device: str | None = None,
+) -> float:
+    """Largest gap between saved scores and a fresh pass of ``model``, on a sample.
+
+    Each patient's image comes from ``cohort``, not from ``saved``, so a score filed
+    under the wrong patient is compared against that patient's own radiograph. This is
+    the one check that ties a score file to a checkpoint: stamps and filenames say
+    where scores should have come from, and only re-scoring shows that they did.
+
+    Mixed precision and batching move scores slightly, so read this against a
+    tolerance rather than zero.
+    """
+    labels = list(config.labels)
+    sample = saved.sort_values("patient_id").sample(min(n, len(saved)), random_state=seed)
+    frame = cohort[cohort["patient_id"].isin(sample["patient_id"])]
+    if len(frame) != len(sample):
+        raise TrainError(
+            f"{len(sample)} sampled patient(s) matched {len(frame)} cohort rows; each "
+            "must appear exactly once"
+        )
+    fresh = predict(model, frame, cache_index, config, device=device)
+    paired = sample[["patient_id", *labels]].merge(
+        fresh[["patient_id", *labels]], on="patient_id", suffixes=("_saved", "_fresh"))
+    return float(max(
+        (paired[f"{label}_saved"] - paired[f"{label}_fresh"]).abs().max() for label in labels
+    ))
 
 
 def predict(

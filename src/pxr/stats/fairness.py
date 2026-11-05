@@ -33,6 +33,8 @@ __all__ = [
     "holm_correct",
     "two_proportion_test",
     "benjamini_hochberg",
+    "per_fold_gaps",
+    "hierarchical_reading",
 ]
 
 EQUIVALENCE_MARGIN = 0.02
@@ -144,6 +146,29 @@ class StandardisedGap:
                   and self.magnitude_ci_high <= self.equivalence_margin)
         return "demographically_robust" if inside else "inconclusive"
 
+    @property
+    def magnitude_direction(self) -> str:
+        """Whether the interval shows standardisation moving the gap, ignoring size."""
+        if np.isnan(self.magnitude_ci_low) or np.isnan(self.magnitude_ci_high):
+            return "not estimated"
+        if self.magnitude_ci_high < 0:
+            return "shrinks"
+        if self.magnitude_ci_low > 0:
+            return "widens"
+        return "no_detected_change"
+
+    @property
+    def within_margin(self) -> bool:
+        """True when the whole interval lies inside the equivalence margin.
+
+        Reported beside ``verdict``, which it does not alter: an interval can exclude
+        zero and still sit inside the margin, a real but practically negligible shift.
+        """
+        if np.isnan(self.magnitude_ci_low) or np.isnan(self.magnitude_ci_high):
+            return False
+        return bool(self.magnitude_ci_low >= -self.equivalence_margin
+                    and self.magnitude_ci_high <= self.equivalence_margin)
+
     def as_row(self) -> dict:
         return {
             "label": self.label, "site": self.site, "stratum": self.stratum,
@@ -158,6 +183,8 @@ class StandardisedGap:
             "magnitude_ci_low": self.magnitude_ci_low,
             "magnitude_ci_high": self.magnitude_ci_high,
             "verdict": self.verdict,
+            "magnitude_direction": self.magnitude_direction,
+            "within_margin": self.within_margin,
             "positivity_ok": self.positivity_ok, "positivity_note": self.positivity_note,
             "equivalence_margin": self.equivalence_margin,
             "usable_replicates": self.usable_replicates,
@@ -1116,6 +1143,66 @@ def two_proportion_test(
         "z": float(z), "p_value": p_value,
         "ci_low": difference - half, "ci_high": difference + half,
     }
+
+
+def per_fold_gaps(
+    frame: pd.DataFrame,
+    labels: list[str],
+    *,
+    fold_col: str = "fold",
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    site: str = "",
+    ci: float = 0.95,
+) -> pd.DataFrame:
+    """Raw AP-PA gap within each fold, as a description of estimation stability.
+
+    Folds share training patients, so they are not independent replications. No
+    p-value is given, and the spread across folds is not a standard error.
+    """
+    reference, exposed = levels
+    rows = []
+    for label in labels:
+        for fold in sorted(np.unique(frame[fold_col].to_numpy()).tolist()):
+            block = frame[frame[fold_col] == fold]
+            row = {"site": site, "label": label, "fold": fold}
+            try:
+                test = two_proportion_test(block, label, view_col=view_col,
+                                           levels=levels, ci=ci)
+            except FairnessError as exc:
+                rows.append({**row, "note": str(exc)})
+                continue
+            rows.append({
+                **row,
+                f"n_{reference}": test["n_a"], f"n_{exposed}": test["n_b"],
+                f"missed_{reference}": int(round(test["rate_a"] * test["n_a"])),
+                f"missed_{exposed}": int(round(test["rate_b"] * test["n_b"])),
+                f"fnr_{reference}": test["rate_a"], f"fnr_{exposed}": test["rate_b"],
+                "gap_raw": test["difference"],
+                "ci_low": test["ci_low"], "ci_high": test["ci_high"], "note": "",
+            })
+    return pd.DataFrame(rows)
+
+
+def hierarchical_reading(frame: pd.DataFrame, *, meaningful: float) -> pd.DataFrame:
+    """Add ``disparity_detected`` and ``reading``, the only verdict fit to report.
+
+    A disparity needs a rejected test, a raw interval excluding zero and a gap of at
+    least ``meaningful``. ``verdict`` is read only where that holds and positivity
+    supported the standardisation.
+    """
+    out = frame.copy()
+    covers_zero = (out["raw_ci_low"] <= 0) & (out["raw_ci_high"] >= 0)
+    detected = (out["reject"].fillna(False).astype(bool) & ~covers_zero
+                & (out["gap_raw"].abs() >= meaningful))
+    supported = out["positivity_ok"].fillna(False).astype(bool)
+    out["disparity_detected"] = detected
+    out["reading"] = np.select(
+        [~detected, ~supported],
+        ["no disparity to interpret", "disparity detected; standardisation unsupported"],
+        default=out["verdict"],
+    )
+    return out
 
 
 def holm_correct(p_values: list[float], alpha: float = 0.05) -> pd.DataFrame:

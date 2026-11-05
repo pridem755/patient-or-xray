@@ -13,6 +13,8 @@ __all__ = [
     "fit_view_temperatures",
     "select_threshold",
     "calibrate_fold",
+    "require_disjoint",
+    "threshold_sensitivity",
     "brier_score",
     "calibration_slope_intercept",
     "expected_calibration_error",
@@ -66,8 +68,7 @@ class FoldCalibration:
                 "achieved_sensitivity": self.achieved_sensitivity.get(label, float("nan")),
                 "calibration_fallback": label in self.fallbacks,
                 "fallback_reason": self.fallbacks.get(label, ""),
-                **{f"T_{view}": value for view, value in temps.items()
-                   if view != "__pooled__"},
+                **{f"T_{view.strip('_')}": value for view, value in temps.items()},
             })
         return pd.DataFrame(rows)
 
@@ -75,6 +76,16 @@ class FoldCalibration:
 # --------------------------------------------------------------------------- #
 # Temperature scaling
 # --------------------------------------------------------------------------- #
+
+
+def _require_probabilities(scores: np.ndarray, source: str) -> None:
+    """Refuse anything but a probability: a NaN compares false, and would read as a miss."""
+    bad = ~np.isfinite(scores) | (scores < 0) | (scores > 1)
+    if bad.any():
+        raise CalibrationError(
+            f"{source}: {int(bad.sum())} score(s) are not probabilities; an unscored "
+            "patient must be fixed at source, not counted as a missed diagnosis"
+        )
 
 
 def _to_logit(probability: np.ndarray, eps: float = 1e-6) -> np.ndarray:
@@ -273,7 +284,8 @@ def select_threshold(
         The achieved value is returned rather than assumed: scores are discrete, so
         the target is rarely met exactly, and the shortfall belongs in the record.
     """
-    observed = ~np.isnan(truth) & ~np.isnan(scores)
+    observed = ~np.isnan(truth)
+    _require_probabilities(scores[observed], "threshold selection")
     y, p = truth[observed], scores[observed]
     if len(y) == 0:
         raise CalibrationError("no observed validation entries to threshold on")
@@ -391,6 +403,7 @@ def calibrate_fold(
 
         scores = validation[score_col].to_numpy(dtype=float)
         truth = validation[truth_col].to_numpy(dtype=float)
+        _require_probabilities(scores, f"fold {fold} validation {label}")
 
         if arm == "global":
             try:
@@ -451,6 +464,7 @@ def apply_calibration(
         if score_col not in out.columns:
             raise CalibrationError(f"test frame lacks {score_col}")
         scores = out[score_col].to_numpy(dtype=float)
+        _require_probabilities(scores, f"fold {calibration.fold} held-out {label}")
         temps = calibration.temperatures[label]
 
         if "global" in temps:
@@ -465,6 +479,69 @@ def apply_calibration(
         out[f"{label}_calibrated"] = calibrated
         out[f"{label}_predicted"] = (calibrated >= calibration.thresholds[label]).astype(float)
     return out
+
+
+def require_disjoint(
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+    fold: int,
+    *,
+    id_col: str = "patient_id",
+) -> None:
+    """Refuse a fold whose thresholds would be fitted on its own held-out patients."""
+    overlap = set(validation[id_col].tolist()) & set(test[id_col].tolist())
+    if overlap:
+        raise CalibrationError(
+            f"fold {fold}: {len(overlap)} patient(s) are both validation and "
+            "held-out; thresholds would be fitted on test patients"
+        )
+
+
+def threshold_sensitivity(
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+    labels: list[str],
+    targets: list[float],
+    *,
+    arm: str = "global",
+    fold_col: str = "fold",
+    id_col: str = "patient_id",
+    **calibrate_kwargs,
+) -> tuple[pd.DataFrame, dict[float, pd.DataFrame]]:
+    """Refit thresholds at each sensitivity target and apply them to held-out folds.
+
+    Each fold and label gets its own threshold, chosen on validation alone and shared
+    by AP and PA. ``fold`` on ``validation`` names the model that scored the patient,
+    not the patient's own fold; a patient scored as both raises.
+
+    Returns
+    -------
+    (thresholds, decisions)
+        ``thresholds`` has one row per target, fold and label, with achieved validation
+        and test sensitivity. ``decisions`` maps each target to its held-out frame.
+    """
+    rows, decisions = [], {}
+    folds = sorted(np.unique(test[fold_col].to_numpy()).tolist())
+    for target in targets:
+        scored = []
+        for fold in folds:
+            val_fold = validation[validation[fold_col] == fold]
+            test_fold = test[test[fold_col] == fold]
+            require_disjoint(val_fold, test_fold, fold, id_col=id_col)
+            fitted = calibrate_fold(val_fold, labels, fold=fold, arm=arm,
+                                    target_sensitivity=target, **calibrate_kwargs)
+            applied = apply_calibration(test_fold, fitted, labels)
+            scored.append(applied)
+            for row in fitted.to_frame().to_dict("records"):
+                positive = applied[f"{row['label']}_true"].to_numpy(dtype=float) == 1
+                called = applied[f"{row['label']}_predicted"].to_numpy(dtype=float) == 1
+                rows.append({
+                    **row, "target_sensitivity": target,
+                    "test_sensitivity": float(called[positive].mean())
+                    if positive.any() else float("nan"),
+                })
+        decisions[target] = pd.concat(scored, ignore_index=True)
+    return pd.DataFrame(rows), decisions
 
 
 # --------------------------------------------------------------------------- #
@@ -615,7 +692,10 @@ def calibration_report(
             for view in sorted(frame[view_col].dropna().unique()):
                 mask = (frame[view_col] == view).to_numpy()
                 source = calibrated if calibrated is not None else raw
-                row[f"ece_{view}"] = expected_calibration_error(
-                    source.to_numpy(float)[mask], truth.to_numpy(float)[mask], bins=bins)
+                in_view = source.to_numpy(float)[mask], truth.to_numpy(float)[mask]
+                row[f"ece_{view}"] = expected_calibration_error(*in_view, bins=bins)
+                row[f"brier_{view}"] = brier_score(*in_view)
+                row[f"slope_{view}"], row[f"intercept_{view}"] = (
+                    calibration_slope_intercept(*in_view))
         rows.append(row)
     return pd.DataFrame(rows)

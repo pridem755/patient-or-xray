@@ -197,6 +197,17 @@ class Config:
         return self.data["model"]
 
     @property
+    def posthoc(self) -> dict:
+        return self.data.get("posthoc") or {}
+
+    def source_hash(self, scope: str) -> str:
+        """Hash naming the existing artifacts: the pinned value, else the current one."""
+        if scope not in HASH_SCOPES:
+            raise ConfigError(f"unknown hash scope {scope!r}; expected {sorted(HASH_SCOPES)}")
+        pinned = (self.posthoc.get("source_hashes") or {}).get(scope)
+        return pinned or compute_scoped_hash(self.data, scope)
+
+    @property
     def analysis(self) -> dict:
         return self.data["analysis"]
 
@@ -519,6 +530,19 @@ def _validate(data: dict) -> None:
             f"outcomes.independence_margin ({margin}) must be smaller than "
             f"power.meaningful_effect ({meaningful}); a shift the study calls "
             "negligible cannot exceed the disparity it calls consequential"
+        )
+
+
+    posthoc = data.get("posthoc") or {}
+    unknown_scopes = set(posthoc.get("source_hashes") or {}) - set(HASH_SCOPES)
+    if unknown_scopes:
+        raise ConfigError(f"posthoc.source_hashes names unknown scope(s): {unknown_scopes}")
+    targets = posthoc.get("sensitivity_targets")
+    primary = data["analysis"]["threshold_rule"].get("fixed_sensitivity_target")
+    if targets is not None and primary not in targets:
+        raise ConfigError(
+            f"posthoc.sensitivity_targets {targets} must include the primary "
+            f"target {primary}, which is what proves the primary result is reproduced"
         )
 
 
