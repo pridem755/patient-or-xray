@@ -371,9 +371,9 @@ def evaluate_cells(
         Output of :func:`cell_positive_counts`.
     meaningful_effect
         The gap the study considers clinically meaningful. A cell is *powered* when
-        its minimum detectable effect is no larger than this. Ten percentage points
-        is the pre-specified value: smaller gaps are hard to call clinically
-        consequential, larger ones would let very thin cells pass.
+        its minimum detectable effect is no larger than this. The pre-specified value
+        is ``analysis.power.meaningful_effect``; callers must pass it, because this
+        default predates it.
     seed
         Fixes the simulation so the tier assignment is reproducible - the gate must
         return the same answer on every run.

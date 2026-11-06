@@ -14,6 +14,116 @@ An earlier design carried a second independently trained inferential dataset and
 
 ---
 
+## Getting Started
+
+### Requirements
+
+| Need | Detail |
+| ---- | ------ |
+| Python | 3.10 or newer |
+| Software tests | CPU only; no dataset, Drive account or GPU |
+| Notebooks 02-05 | The study data below; no GPU |
+| Notebooks 06 and 08 | The `train` extra; a GPU is strongly recommended |
+| Notebook 09 | The `train` extra, because it loads every checkpoint to verify it; no GPU |
+| Notebook 11 | A GPU, unless `posthoc.rescore_patients_per_fold` is `0` |
+
+### Install
+
+```bash
+git clone https://github.com/pridem755/patient-or-xray.git
+cd patient-or-xray
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e ".[dev,train]"
+python -m pytest -q
+python -m ruff check .
+```
+
+The repository is private, so cloning needs an account with access. Each notebook's first cell clones it in Colab, which needs the same access.
+
+Run commands from the repository root: `config/study_config.yaml` is resolved relative to it.
+
+### Tested versions
+
+Dependencies are unpinned apart from `torch>=2.3`, which the training code requires. The test suite last passed locally on Python 3.14.0, numpy 2.5.2, pandas 3.0.5, scipy 1.18.0, scikit-learn 1.9.0, statsmodels 0.14.6, pyarrow 25.0.1 and torch 2.13.0 (CPU). Colab carries different versions, and a local pass does not prove a Colab pass. Record `pip freeze` beside any run you intend to report.
+
+### Data access
+
+MIMIC-CXR and MIMIC-IV require a credentialed PhysioNet account, completed human-subjects training and a signed data use agreement. No patient data is stored in this repository, and none should be committed.
+
+Place the following under the artifact root, which is `paths.drive_root`:
+
+| Path | Contents | Source |
+| ---- | -------- | ------ |
+| `data/metadata/mimic-cxr/mimic-cxr-2.0.0-metadata.csv` | Image records, decompressed | MIMIC-CXR-JPG |
+| `data/metadata/mimic-cxr/mimic-cxr-2.0.0-chexpert.csv` | Study labels, decompressed | MIMIC-CXR-JPG |
+| `data/metadata/mimic-cxr/patients.csv` | Age and sex, decompressed | MIMIC-IV |
+| `data/manifests/mimic-cxr_manifest.txt` | One held image name per line | Prepared upstream |
+| `data/raw_zips/mimic_images.zip` | 8-bit single-channel 224x224 images, one per patient | Prepared upstream |
+
+**Known gap.** This repository does not contain the step that selects one image per patient, resizes it and writes the archive and manifest. Notebook 02 refuses a patient with more than one retained image, and notebook 05 refuses any other image size, so a researcher starting from PhysioNet must reproduce that step before notebook 02 will run.
+
+### Configuring paths
+
+Paths are set in `config/study_config.yaml`, never in source code. To run somewhere else, set environment variables rather than editing the tracked file:
+
+| Variable | Overrides | Purpose |
+| -------- | --------- | ------- |
+| `PXR_DRIVE_ROOT` | `paths.drive_root` | Folder holding `data/`, `models/` and `outputs/` |
+| `PXR_LOCAL_SCRATCH` | `paths.local_scratch` | Fast local disk for archives and the image cache |
+| `PXR_REPO` | Notebook setup cell | The checkout, when the kernel does not start in `notebooks/` |
+
+Neither path variable moves a configuration hash, so saved artifacts stay reachable. Notebooks stop with an explanation if the artifact root does not exist, rather than writing to a disk that will not survive the session.
+
+### Execution modes
+
+Choose the cheapest mode that answers your question.
+
+| Mode | Needs | Run | Cost |
+| ---- | ----- | --- | ---- |
+| Read saved results | `outputs/posthoc/` | Open the tables; no code | None |
+| Regenerate statistics | `decisions_*`, `oof_*`, `val_*`, `label_tiers_*`, checkpoints, cohort, folds | 09, then 11 with `rescore_patients_per_fold: 0` | CPU, minutes |
+| Verify scores against checkpoints | As above, plus the image cache | 11 with rescoring on | One sample per fold on GPU |
+| Inference from existing checkpoints | Checkpoints, cohort, folds, image cache | 06 with `ALLOW_TRAINING = False`, then 08 and 09 | One inference pass per fold |
+| Full training | Everything in Data access | 02 through 09, with `ALLOW_TRAINING = True` in 06 | GPU hours |
+
+Notebook 06 stops rather than training when a checkpoint is absent, so a wrong path cannot start a run by accident. Set `ALLOW_TRAINING = True` only to train deliberately.
+
+`posthoc.source_hashes` points notebooks 09 and 11 at artifacts written under older hashes. Regeneration order after a configuration change is 02, 03, 04, `scripts/restamp_checkpoints.py`, 06 (inference only), 08, 09.
+
+### Notebooks
+
+Run them in order from a fresh kernel. Notebook numbers 01, 07 and 10 are unused.
+
+| Notebook | Purpose | Main outputs |
+| -------- | ------- | ------------ |
+| `02_build_cohorts` | Build and validate the cohort | `data/cohorts/cohort_*`, `flow_*`, `audit_*` |
+| `03_power_gate` | Assign analysis tiers | `outputs/analysis/label_tiers_*`, `tier_sensitivity_*` |
+| `04_freeze_prereg` | Freeze the config, assign folds, render the plan | `data/splits/folds_*`, `fingerprints_*`, `outputs/analysis/study_config_*`, `analysis_plan_*` |
+| `05_cache_images` | Pack the image cache | `data/image_cache/mimic-cxr/` |
+| `06_train` | Train and score held-out folds | `models/*.pt`, `outputs/scores/oof_*` |
+| `08_calibrate_and_threshold` | Fit calibration and thresholds | `outputs/scores/val_*`, `decisions_*`, `outputs/calibration/` |
+| `09_primary_analysis` | Primary AP-PA analysis | `outputs/posthoc/acquisition_gaps_*` and related tables |
+| `11_posthoc_analyses` | Verify artifacts and run post hoc analyses | `outputs/posthoc/` |
+
+Hash-stamped names mean a table from an older configuration is never mistaken for a current one. Read `acquisition_gaps_*`, column `reading`, for the conclusion on each label; it applies the interpretation hierarchy described below.
+
+### Troubleshooting
+
+| Message | Cause | Fix |
+| ------- | ----- | --- |
+| `artifact root ... does not exist` | Drive not mounted, wrong Google account, or wrong path | Mount Drive, or set `PXR_DRIVE_ROOT` |
+| `no checkout at ...` | The clone failed, or the kernel started elsewhere | Check repository access, or set `PXR_REPO` |
+| `checkpoint(s) absent` or `no checkpoint at` | Wrong artifact root, or models were never trained | Check `paths.drive_root`; set `ALLOW_TRAINING = True` only to train |
+| `FileNotFoundError` naming a stamped file | The file was written under different hashes | Set `posthoc.source_hashes`, or regenerate from the named notebook |
+| `trained under fold mapping` or `folds match but` | The partition changed since training | Restore the partition, or retrain that fold. Do not restamp |
+| `trained on cohort ...` | The cohort stamp moved | Run `scripts/restamp_checkpoints.py --dry-run` |
+| `could not be read as a checkpoint` | Truncated file, or one holding more than tensors and plain values | Treat it as damaged or untrusted; restore or retrain |
+| `refusing to overwrite` or `stopped while writing` | Notebook 08 outputs already exist or are partial | Keep a finished run; set `RECOVER_PARTIAL_RUN = True` for a partial one |
+| `[uncalibrated: ...]` in notebook 08 | Too few explicit negatives for a label | Expected for some labels; the label stays at `T = 1` |
+| `No module named 'torch'` | The `train` extra is not installed | `pip install -e ".[train]"` |
+
+---
+
 ## Research Motivation
 
 Chest X-ray AI performance is usually summarized across an entire dataset. Aggregate performance, however, can conceal systematic differences in reliability across the conditions under which images are acquired.
@@ -343,6 +453,7 @@ patient-or-xray/
 ├── src/pxr/
 │   ├── config.py
 │   ├── prereg.py
+│   ├── provenance.py
 │   │
 │   ├── data/
 │   │   ├── cohort.py
@@ -356,17 +467,21 @@ patient-or-xray/
 │   └── stats/
 │       ├── power.py
 │       ├── calibration.py
-│       └── fairness.py
+│       ├── fairness.py
+│       └── performance.py
 │
 ├── notebooks/
-│   ├── 02_*.ipynb
-│   ├── 03_*.ipynb
-│   ├── 04_*.ipynb
-│   ├── 05_*.ipynb
+│   ├── 02_build_cohorts.ipynb
+│   ├── 03_power_gate.ipynb
+│   ├── 04_freeze_prereg.ipynb
+│   ├── 05_cache_images.ipynb
 │   ├── 06_train.ipynb
-│   ├── 08_*.ipynb
-│   └── 09_*.ipynb
+│   ├── 08_calibrate_and_threshold.ipynb
+│   ├── 09_primary_analysis.ipynb
+│   └── 11_posthoc_analyses.ipynb
 │
+├── prereg/analysis_plan.md
+├── scripts/restamp_checkpoints.py
 ├── tests/
 │
 └── README.md
@@ -394,6 +509,10 @@ The major responsibilities are:
 
 `prereg.py` renders the analysis plan from the frozen study configuration.
 
+`performance.py` computes view-specific classification and discrimination metrics.
+
+`provenance.py` guards saved artifacts: manifests, overwrite refusal, partition checks and decision comparison.
+
 ---
 
 ## Pipeline
@@ -401,7 +520,7 @@ The major responsibilities are:
 The intended analysis sequence is:
 
 ```text
-02 → 03 → 04 → 05 → 06 → 08 → 09
+02 → 03 → 04 → 05 → 06 → 08 → 09 → 11
 ```
 
 Conceptually:
@@ -422,7 +541,11 @@ Model training + OOF prediction
 Calibration + threshold freezing
     ↓
 Primary AP–PA analysis
+    ↓
+Post hoc analyses + artifact verification
 ```
+
+Notebook 09 writes to `outputs/posthoc/` so saved originals are never replaced. Notebook 11 re-scores a sample from each checkpoint on GPU and compares rebuilt decisions with the saved ones, so notebook 09's tables should not be relied on until it finishes. The 85% and 95% operating points in notebook 11 are post hoc.
 
 A downstream artifact should never be reused when its required upstream provenance no longer matches.
 
@@ -435,14 +558,18 @@ The repository includes a substantial automated regression suite covering both c
 At the latest QA checkpoint:
 
 ```text
-609 passed
+904 passed
 5 skipped
 ruff clean
 ```
 
 The five skipped tests are explicitly marked illustrative doctests rather than silently missing executable coverage.
 
-The model-training test suite contains **49 executing tests** covering critical behaviors including checkpoint provenance, wrong split rejection, wrong membership rejection, site and fold mismatches, reordered labels, architecture mismatches, cohort mismatches, missing provenance, provenance bypass attempts, train/validation overlap, prohibited horizontal flipping, best-epoch restoration, and prediction-ID alignment.
+CI runs the same checks on every push with synthetic fixtures, so it needs no patient data, Drive credentials or GPU. `pre-commit install` runs ruff before each commit.
+
+`tests/test_golden_statistics.py` pins the statistical chain to values recorded before a change, on synthetic data. A failure there means a calculation moved, which is a scientific change to document rather than a test to update. Notebooks 02 to 05 run unstubbed on a synthetic tree; notebooks 08, 09 and 11 run with inference stubbed; notebook 06 runs up to its training guard.
+
+The model-training test suite contains **55 executing tests** covering critical behaviors including checkpoint provenance, wrong split rejection, wrong membership rejection, site and fold mismatches, reordered labels, architecture mismatches, cohort mismatches, missing provenance, provenance bypass attempts, train/validation overlap, prohibited horizontal flipping, best-epoch restoration, and prediction-ID alignment.
 
 CI also guards against accidental disappearance of model-layer test coverage.
 

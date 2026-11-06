@@ -671,7 +671,7 @@ def validate_primary_cohort(
     ...     observation_labels=cfg.observation_schema("mimic-cxr"),
     ...     artifact="cohort_mimic-cxr",
     ...     expected_site="mimic-cxr",
-    ...     expected_config_hash=cfg.config_hash,
+    ...     expected_config_hash=cfg.cohort_hash,
     ... )
     >>> print(report.summary())  # doctest: +SKIP
     """

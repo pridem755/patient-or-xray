@@ -16,12 +16,11 @@ dependencies = [
     "statsmodels",
     "pyyaml",
     "matplotlib",
-    "tqdm",
 ]
 
 [project.optional-dependencies]
-train = ["torch", "torchvision", "pillow"]
-dev = ["pytest", "ruff"]
+train = ["torch>=2.3", "torchvision", "pillow"]
+dev = ["pytest", "ruff", "pillow", "pre-commit"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

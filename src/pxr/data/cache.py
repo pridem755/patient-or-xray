@@ -10,6 +10,7 @@ import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -69,6 +70,12 @@ class CacheIndex:
     @property
     def image_size(self) -> int:
         return int(self.manifest["image_size"])
+
+    @cached_property
+    def positions(self) -> dict[str, tuple[int, int]]:
+        """Shard and row per image, built once: a join per read dominates at cohort size."""
+        located = zip(self.frame["shard"].astype(int), self.frame["row"].astype(int), strict=True)
+        return dict(zip(self.frame["image_id"].astype(str), located, strict=True))
 
     def shard_path(self, shard: int) -> Path:
         return self.directory / f"shard_{shard:04d}.npy"
@@ -221,6 +228,11 @@ def build_cache(
                 for row, (key, name) in enumerate(block):
                     with archive.open(str(name)) as handle:
                         pixels = np.array(Image.open(io.BytesIO(handle.read())))
+                    if pixels.dtype != np.uint8:
+                        raise CacheError(
+                            f"{name}: expected 8-bit pixels, got {pixels.dtype}. Storing "
+                            "them as uint8 would wrap the values silently; convert upstream."
+                        )
                     if pixels.ndim != 2:
                         raise CacheError(
                             f"{name}: expected a single-channel image, got shape "
@@ -326,20 +338,20 @@ def read_images(index: CacheIndex, image_ids: Iterable[str]) -> np.ndarray:
     Shards are opened memory-mapped and grouped, so a batch spanning several shards
     still touches each file once.
     """
-    wanted = pd.DataFrame({"image_id": [str(i) for i in image_ids]})
-    located = wanted.merge(index.frame, on="image_id", how="left")
-    absent = located[located["shard"].isna()]
-    if len(absent):
-        raise CacheError(
-            f"{len(absent)} image(s) are not in the cache "
-            f"(e.g. {absent['image_id'].head(3).tolist()})"
-        )
+    wanted = [str(i) for i in image_ids]
+    absent = [i for i in wanted if i not in index.positions]
+    if absent:
+        raise CacheError(f"{len(absent)} image(s) are not in the cache (e.g. {absent[:3]})")
 
     size = index.image_size
-    out = np.zeros((len(located), size, size), dtype=np.uint8)
-    for shard, block in located.groupby("shard"):
+    out = np.zeros((len(wanted), size, size), dtype=np.uint8)
+    if not wanted:
+        return out
+    located = np.array([index.positions[i] for i in wanted])
+    for shard in np.unique(located[:, 0]):
+        rows = np.flatnonzero(located[:, 0] == shard)
         data = np.load(index.shard_path(int(shard)), mmap_mode="r")
-        out[block.index.to_numpy()] = data[block["row"].to_numpy().astype(int)]
+        out[rows] = data[located[rows, 1]]
     return out
 
 

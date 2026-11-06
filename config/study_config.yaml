@@ -9,6 +9,7 @@ meta:
 # Paths 
 # -----------------------------------------------------------------------------
 paths:
+  # PXR_DRIVE_ROOT and PXR_LOCAL_SCRATCH override these two without moving a scoped hash.
   drive_root: /content/drive/MyDrive/patient-or-xray
   raw_zips: data/raw_zips
   metadata: data/metadata

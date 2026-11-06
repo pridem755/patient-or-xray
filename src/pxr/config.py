@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,11 +20,18 @@ __all__ = [
     "compute_config_hash",
     "compute_scoped_hash",
     "HASH_SCOPES",
+    "PATH_OVERRIDES",
     "EXPECTED_VIEW_LEVELS",
     "freeze_config",
 ]
 
 HASH_LENGTH = 12
+
+#: Environment variables that relocate artifacts without editing the tracked config.
+PATH_OVERRIDES: dict[str, str] = {
+    "drive_root": "PXR_DRIVE_ROOT",
+    "local_scratch": "PXR_LOCAL_SCRATCH",
+}
 
 
 class ConfigError(ValueError):
@@ -312,6 +320,17 @@ class Config:
     def site_names(self) -> list[str]:
         return list(self.sites)
 
+    def require_root(self) -> Path:
+        """The artifact root, refused when absent so outputs never land on a disposable disk."""
+        root = Path(self.paths["drive_root"])
+        if not root.is_dir():
+            raise ConfigError(
+                f"artifact root {root} does not exist. In Colab, mount Drive and check "
+                f"paths.drive_root; elsewhere set {PATH_OVERRIDES['drive_root']} to the "
+                "folder holding data/ and outputs/"
+            )
+        return root
+
     def drive_path(self, key: str) -> Path:
         """Absolute Drive path for a configured directory key, e.g. ``"cohorts"``."""
         if key not in self.paths:
@@ -371,10 +390,10 @@ def _validate(data: dict) -> None:
         raise ConfigError(f"missing config section(s): {missing}")
 
     labels = data["labels"]
-    analysis = labels.get("analysis") or []
-    if not analysis:
+    analysis_labels = labels.get("analysis") or []
+    if not analysis_labels:
         raise ConfigError("labels.analysis is empty")
-    if len(set(analysis)) != len(analysis):
+    if len(set(analysis_labels)) != len(analysis_labels):
         raise ConfigError("labels.analysis contains duplicates")
 
     # Verifying every analysis label resolves through each site's observation schema
@@ -387,7 +406,7 @@ def _validate(data: dict) -> None:
         source_labels = set(schemas[schema_name])
         renames = harmon.get(schema_name) or {}
         reachable = {renames.get(lab, lab) for lab in source_labels}
-        unreachable = [lab for lab in analysis if lab not in reachable]
+        unreachable = [lab for lab in analysis_labels if lab not in reachable]
         if unreachable:
             raise ConfigError(
                 f"site {site!r} (schema {schema_name!r}) cannot supply analysis label(s) "
@@ -395,7 +414,7 @@ def _validate(data: dict) -> None:
             )
 
     secondary = set(labels.get("secondary_lane") or [])
-    stray = secondary - set(analysis)
+    stray = secondary - set(analysis_labels)
     if stray:
         raise ConfigError(f"labels.secondary_lane contains non-analysis labels: {sorted(stray)}")
 
@@ -580,7 +599,11 @@ def load_config(path: str | Path = "config/study_config.yaml") -> Config:
     if not isinstance(data, dict):
         raise ConfigError(f"config must parse to a mapping, got {type(data).__name__}")
     _validate(data)
-    return Config(data=data, path=path, config_hash=compute_config_hash(data))
+    config_hash = compute_config_hash(data)
+    for key, variable in PATH_OVERRIDES.items():
+        if os.environ.get(variable):
+            data["paths"][key] = os.environ[variable]
+    return Config(data=data, path=path, config_hash=config_hash)
 
 
 def freeze_config(cfg: Config, frozen_dir: str | Path = "config/frozen") -> Path:

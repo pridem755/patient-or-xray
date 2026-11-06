@@ -452,6 +452,61 @@ class TestUncalibratableLabels:
         assert not result.fallbacks
         assert not result.to_frame().calibration_fallback.any()
 
+    def _thin_negatives(self, negatives=10):
+        """PA holds too few explicit negatives for a temperature of its own."""
+        rng = np.random.default_rng(3)
+        n = 4000
+        views = np.where(np.arange(n) < n // 2, "AP", "PA")
+        truth = rng.binomial(1, 0.5, n).astype(float)
+        truth[views == "PA"] = 1.0
+        truth[n - negatives:] = 0.0
+        return pd.DataFrame({
+            "view": views, "Atelectasis_true": truth,
+            "Atelectasis_score": np.clip(rng.beta(5, 2, n), 0.01, 0.99),
+        })
+
+    def test_a_thin_view_is_flagged_with_its_counts(self):
+        row = calibrate_fold(self._thin_negatives(), ["Atelectasis"], fold=0,
+                             arm="view").to_frame().iloc[0]
+        assert row.view_fallback
+        assert row.view_fallback_reason == "PA: 1990 positives, 10 negatives"
+
+    def test_a_thin_view_keeps_the_pooled_temperature_not_identity(self):
+        result = calibrate_fold(self._thin_negatives(), ["Atelectasis"], fold=0, arm="view")
+        temps = result.temperatures["Atelectasis"]
+        assert temps["PA"] == temps["__pooled__"] != 1.0
+        assert temps["AP"] != temps["__pooled__"]
+        assert not result.to_frame().calibration_fallback.any()
+
+    def test_the_support_floor_is_inclusive(self):
+        frame = self._thin_negatives(negatives=25)
+        assert not calibrate_fold(frame, ["Atelectasis"], fold=0,
+                                  arm="view").to_frame().view_fallback.any()
+
+    def test_the_floors_reach_the_flag(self):
+        frame = self._thin_negatives(negatives=25)
+        row = calibrate_fold(frame, ["Atelectasis"], fold=0, arm="view",
+                             min_negatives_per_view=26).to_frame().iloc[0]
+        assert row.view_fallback
+
+    def test_recording_a_fallback_leaves_the_fit_unchanged(self):
+        frame = self._thin_negatives()
+        scores = frame["Atelectasis_score"].to_numpy()
+        truth = frame["Atelectasis_true"].to_numpy()
+        fitted = fit_view_temperatures(scores, truth, frame["view"].to_numpy())
+        result = calibrate_fold(frame, ["Atelectasis"], fold=0, arm="view")
+        assert result.temperatures["Atelectasis"] == fitted
+
+    def test_the_global_arm_has_no_view_fallback(self):
+        assert not calibrate_fold(self._thin_negatives(), ["Atelectasis"], fold=0,
+                                  arm="global").to_frame().view_fallback.any()
+
+    def test_a_label_at_identity_is_not_also_a_view_fallback(self):
+        row = calibrate_fold(self._frame(), ["Atelectasis"], fold=0,
+                             arm="view").to_frame().iloc[0]
+        assert row.calibration_fallback
+        assert not row.view_fallback
+
     def test_applying_an_identity_temperature_leaves_scores_unchanged(self):
         frame = self._frame()
         result = calibrate_fold(frame, ["Atelectasis"], fold=0, arm="global")

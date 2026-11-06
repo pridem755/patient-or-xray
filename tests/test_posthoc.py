@@ -231,6 +231,7 @@ class TestThresholdSensitivity:
         val, test = validation_and_test()
         grid, _ = threshold_sensitivity(val, test, [LABEL], [0.90], arm="view")
         assert {"T_AP", "T_PA", "T_pooled"} <= set(grid.columns)
+        assert {"view_fallback", "view_fallback_reason"} <= set(grid.columns)
 
 
 class TestCalibrationByView:
@@ -536,7 +537,8 @@ def _rebound_paths(tree: ast.Module) -> list[str]:
 
     def is_path(node) -> bool:
         if isinstance(node, ast.Call):
-            return getattr(node.func, "id", "") == "Path"
+            return (getattr(node.func, "id", "") == "Path"
+                    or getattr(node.func, "attr", "") == "require_root")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             return is_path(node.left) or getattr(node.left, "id", "") in paths
         return False
@@ -561,6 +563,17 @@ class TestNotebooks:
         tree = ast.parse("ROOT = Path('r')\nCALIB = ROOT / 'x'\n"
                          "CALIB = cfg.analysis['calibration']\n")
         assert _rebound_paths(tree) == ["CALIB"]
+
+    def test_the_guard_sees_the_root_the_notebooks_actually_use(self):
+        tree = ast.parse("ROOT = cfg.require_root()\nCALIB = ROOT / 'x'\n"
+                         "CALIB = cfg.analysis['calibration']\n")
+        assert _rebound_paths(tree) == ["CALIB"]
+
+    def test_the_guard_catches_the_defect_in_notebook_08_itself(self):
+        path = REPO / "notebooks" / "08_calibrate_and_threshold.ipynb"
+        source = ast.unparse(_module(path))
+        assert "CAL_CFG = cfg.analysis['calibration']" in source
+        assert "CALIB" in _rebound_paths(ast.parse(source.replace("CAL_CFG", "CALIB")))
 
     def test_notebook_09_exports_the_standardised_interval(self):
         source = "\n".join(_code(REPO / "notebooks" / "09_primary_analysis.ipynb"))

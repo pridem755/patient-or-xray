@@ -49,7 +49,7 @@ def file_manifest(root: str | Path, patterns: Iterable[str]) -> pd.DataFrame:
             rows.append({"pattern": pattern, "path": "", "bytes": 0, "sha256": "",
                          "status": "not found"})
         for path in found:
-            rows.append({"pattern": pattern, "path": str(path.relative_to(root)),
+            rows.append({"pattern": pattern, "path": path.relative_to(root).as_posix(),
                          "bytes": path.stat().st_size, "sha256": _sha256(path),
                          "status": "found"})
     return pd.DataFrame(rows)
@@ -206,8 +206,13 @@ def compare_estimates(
     """Original and updated values side by side, one row per key and column.
 
     ``match`` is false where the values differ by more than ``tolerance``, or where a
-    row exists on one side only. Two missing values count as a match.
+    row exists on one side only. Two missing values count as a match, but a column
+    neither table holds is refused: nothing was compared, so nothing can match.
     """
+    absent = [c for c in columns if c not in original.columns and c not in updated.columns]
+    if absent:
+        raise ProvenanceError(f"neither table holds column(s) {absent}; nothing to compare")
+
     def index(frame: pd.DataFrame) -> dict:
         records = frame.to_dict("records")
         table = {tuple(row[key] for key in keys): row for row in records}

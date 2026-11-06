@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 import random
 import time
 from collections.abc import Callable, Iterable
@@ -27,6 +28,7 @@ __all__ = [
     "rescore_difference",
     "CheckpointProvenance",
     "save_checkpoint",
+    "read_checkpoint",
     "load_checkpoint",
 ]
 
@@ -158,8 +160,7 @@ class CheckpointProvenance:
             raise TrainError(
                 f"{where}: trained as {self.architecture}, not {architecture}"
             )
-        if (cohort_hash is not None and self.cohort_hash is not None
-                and cohort_hash != self.cohort_hash):
+        if cohort_hash is not None and cohort_hash != self.cohort_hash:
             raise TrainError(
                 f"{where}: trained on cohort {self.cohort_hash}, "
                 f"but {cohort_hash} is in hand."
@@ -243,8 +244,6 @@ def history_provenance_differs(
     equivalent, because an unstamped history cannot be shown to describe the
     checkpoint beside it.
     """
-    import pandas as pd
-
     path = history_path(directory, site, fold)
     if not path.exists():
         return [f"no training history at {path.name}"]
@@ -291,6 +290,32 @@ def save_checkpoint(
     return path
 
 
+def read_checkpoint(path: str | Path) -> dict:
+    """Read a checkpoint's payload without executing anything stored in it.
+
+    Checkpoints hold only tensors and plain values, so the restricted unpickler
+    suffices. A file that needs more is damaged or is not one of ours.
+    """
+    import torch
+
+    path = Path(path)
+    if not path.exists():
+        raise TrainError(f"no checkpoint at {path}")
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, EOFError, RuntimeError) as exc:
+        raise TrainError(
+            f"{path.name} could not be read as a checkpoint. It may be truncated, or it "
+            f"holds objects other than tensors and plain values: {exc}"
+        ) from exc
+    if not isinstance(payload, dict) or "provenance" not in payload:
+        raise TrainError(
+            f"{path.name} carries no provenance and cannot be shown to be "
+            "out-of-fold for anyone; retrain it"
+        )
+    return payload
+
+
 def load_checkpoint(
     path: str | Path,
     *,
@@ -305,8 +330,9 @@ def load_checkpoint(
 ):
     """Load a checkpoint, refusing one from a different experiment.
 
-    Every identifying argument is required. A checkpoint that is loaded without
-    being checked is the failure this exists to prevent.
+    Both fingerprints, the labels and the architecture are required, and every pipeline
+    call also passes ``site``, ``fold`` and ``cohort_hash``. A checkpoint that is loaded
+    without being checked is the failure this exists to prevent.
 
     ``train_config`` extends the check past what the provenance record can express.
     :class:`CheckpointProvenance` stores no hyperparameter, so without it a
@@ -327,19 +353,8 @@ def load_checkpoint(
         If the file is absent, carries no provenance, does not match, or - when
         ``train_config`` is given - was trained under different settings.
     """
-    import torch
-
     path = Path(path)
-    if not path.exists():
-        raise TrainError(f"no checkpoint at {path}")
-
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    if not isinstance(payload, dict) or "provenance" not in payload:
-        raise TrainError(
-            f"{path.name} carries no provenance and cannot be shown to be "
-            "out-of-fold for anyone; retrain it"
-        )
-
+    payload = read_checkpoint(path)
     provenance = CheckpointProvenance(**payload["provenance"])
     if train_config is not None:
         differences = training_settings_differ(
@@ -498,6 +513,11 @@ class CachedImageDataset:
         train: bool,
         config: TrainConfig,
     ):
+        if cache_index.image_size != config.image_size:
+            raise TrainError(
+                f"the cache holds {cache_index.image_size}px images but the configuration "
+                f"says {config.image_size}px; rebuild the cache or correct model.image_size"
+            )
         self.frame = frame.reset_index(drop=True)
         self.cache = cache_index
         self.labels = labels
@@ -826,6 +846,8 @@ def rescore_difference(
     fresh = predict(model, frame, cache_index, config, device=device)
     paired = sample[["patient_id", *labels]].merge(
         fresh[["patient_id", *labels]], on="patient_id", suffixes=("_saved", "_fresh"))
+    if paired.isna().any(axis=None):
+        raise TrainError("a sampled patient has no score, so the comparison proves nothing")
     return float(max(
         (paired[f"{label}_saved"] - paired[f"{label}_fresh"]).abs().max() for label in labels
     ))
@@ -849,6 +871,8 @@ def predict(
     """
     import torch
 
+    if frame.empty:
+        raise TrainError("no patients to score; check the fold's role assignment")
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device).eval()
     dataset = CachedImageDataset(frame, cache_index, config.labels, train=False,

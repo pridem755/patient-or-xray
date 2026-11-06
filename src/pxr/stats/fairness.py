@@ -199,6 +199,16 @@ class StandardisedGap:
 # --- Vectorised core ---
 
 
+def _require_decisions(positives: pd.DataFrame, predicted: str) -> None:
+    """Refuse a positive patient with no decision: NaN is not 0, so it reads as detected."""
+    missing = int(positives[predicted].isna().sum())
+    if missing:
+        raise FairnessError(
+            f"{missing} disease-positive patient(s) have no {predicted}; an absent "
+            "decision would count as a detection and understate the false-negative rate"
+        )
+
+
 def _as_arrays(
     frame: pd.DataFrame, label: str, stratum: str, levels: tuple[str, str],
     view_col: str = "view",
@@ -220,6 +230,7 @@ def _as_arrays(
         raise FairnessError(f"frame lacks the stratum column {stratum!r}")
 
     positives = frame[frame[truth] == 1]
+    _require_decisions(positives, predicted)
     return {
         "missed": (positives[predicted] == 0).to_numpy(),
         "is_a": (positives[stratum] == levels[0]).to_numpy(),
@@ -278,6 +289,7 @@ def false_negative_rate(frame: pd.DataFrame, label: str) -> float:
     positives = frame[frame[truth] == 1]
     if len(positives) == 0:
         return float("nan")
+    _require_decisions(positives, predicted)
     return float((positives[predicted] == 0).mean())
 
 
@@ -383,6 +395,7 @@ def standardise_by_strata(
         return float("nan")
 
     predicted = f"{label}_predicted"
+    _require_decisions(positives, predicted)
     total = 0.0
     for key, weight in reference.items():
         mask = np.ones(len(positives), dtype=bool)
@@ -845,6 +858,7 @@ def analyse_acquisition(
         notes.append(f"demographic support: {note}")
 
     positives = frame[frame[truth] == 1]
+    _require_decisions(positives, predicted)
     missed = (positives[predicted] == 0).to_numpy()
     is_ref = (positives[view_col] == levels[0]).to_numpy()
     is_exp = (positives[view_col] == levels[1]).to_numpy()
@@ -1017,6 +1031,7 @@ def interaction_model(
             "too few to fit an interaction model"
         )
 
+    _require_decisions(positives, predicted)
     positives["error"] = (positives[predicted] == 0).astype(int)
     if positives["error"].nunique() < 2:
         raise FairnessError(f"{label}: the model made no errors, or only errors")
@@ -1100,6 +1115,7 @@ def two_proportion_test(
 
     reference, exposed = levels
     positives = frame[frame[truth] == 1]
+    _require_decisions(positives, predicted)
     arms = {}
     for name in (reference, exposed):
         arm = positives[positives[view_col] == name]
@@ -1182,8 +1198,9 @@ def hierarchical_reading(frame: pd.DataFrame, *, meaningful: float) -> pd.DataFr
     supported the standardisation.
     """
     out = frame.copy()
-    covers_zero = (out["raw_ci_low"] <= 0) & (out["raw_ci_high"] >= 0)
-    detected = (out["reject"].fillna(False).astype(bool) & ~covers_zero
+    interval_known = out["raw_ci_low"].notna() & out["raw_ci_high"].notna()
+    excludes_zero = interval_known & ((out["raw_ci_low"] > 0) | (out["raw_ci_high"] < 0))
+    detected = (out["reject"].fillna(False).astype(bool) & excludes_zero
                 & (out["gap_raw"].abs() >= meaningful))
     supported = out["positivity_ok"].fillna(False).astype(bool)
     out["disparity_detected"] = detected
@@ -1195,6 +1212,18 @@ def hierarchical_reading(frame: pd.DataFrame, *, meaningful: float) -> pd.DataFr
     return out
 
 
+def _require_p_values(p_values: list[float]) -> np.ndarray:
+    """Refuse anything but a probability: a NaN would otherwise inherit its neighbour's rank."""
+    values = np.asarray(p_values, dtype=float)
+    invalid = ~((values >= 0) & (values <= 1))
+    if invalid.any():
+        raise FairnessError(
+            f"{int(invalid.sum())} of {len(values)} p-value(s) are not in [0, 1]; an "
+            "untested hypothesis cannot enter a corrected family"
+        )
+    return values
+
+
 def holm_correct(p_values: list[float], alpha: float = 0.05) -> pd.DataFrame:
     """Holm-Bonferroni: strong family-wise error control for the confirmatory family.
 
@@ -1202,7 +1231,7 @@ def holm_correct(p_values: list[float], alpha: float = 0.05) -> pd.DataFrame:
     guarantee, and over BH because the primary family makes confirmatory claims where
     a single false positive is the error to avoid.
     """
-    values = np.asarray(p_values, dtype=float)
+    values = _require_p_values(p_values)
     order = np.argsort(values)
     m = len(values)
     adjusted = np.empty(m)
@@ -1224,7 +1253,7 @@ def benjamini_hochberg(p_values: list[float], alpha: float = 0.05) -> pd.DataFra
     than to make claims, so tolerating a controlled share of false discoveries buys
     worthwhile power.
     """
-    values = np.asarray(p_values, dtype=float)
+    values = _require_p_values(p_values)
     order = np.argsort(values)
     m = len(values)
     adjusted = np.empty(m)

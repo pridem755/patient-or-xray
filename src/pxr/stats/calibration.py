@@ -51,6 +51,10 @@ class FoldCalibration:
         through uncalibrated at ``T = 1``. Recorded per label so the notebook can
         report which estimates rest on uncalibrated scores rather than leaving it
         silent - an uncalibrated label is usable but the reader should know.
+    view_fallbacks
+        Labels where a view was too thin for its own temperature, naming that view and
+        its counts. It carries the pooled temperature rather than ``T = 1``, so these
+        are kept apart from ``fallbacks``.
     """
 
     fold: int
@@ -59,6 +63,7 @@ class FoldCalibration:
     thresholds: dict[str, float] = field(default_factory=dict)
     achieved_sensitivity: dict[str, float] = field(default_factory=dict)
     fallbacks: dict[str, str] = field(default_factory=dict)
+    view_fallbacks: dict[str, str] = field(default_factory=dict)
 
     def to_frame(self) -> pd.DataFrame:
         rows = []
@@ -70,6 +75,8 @@ class FoldCalibration:
                 "achieved_sensitivity": self.achieved_sensitivity.get(label, float("nan")),
                 "calibration_fallback": label in self.fallbacks,
                 "fallback_reason": self.fallbacks.get(label, ""),
+                "view_fallback": label in self.view_fallbacks,
+                "view_fallback_reason": self.view_fallbacks.get(label, ""),
                 **{f"T_{view.strip('_')}": value for view, value in temps.items()},
             })
         return pd.DataFrame(rows)
@@ -222,6 +229,25 @@ def _apply_by_view(
     return out
 
 
+def _unsupported_views(
+    scores: np.ndarray,
+    truth: np.ndarray,
+    views: np.ndarray,
+    *,
+    min_positives: int,
+    min_negatives: int,
+) -> dict[str, str]:
+    """Views below the support floor, each with its positive and negative counts."""
+    unsupported = {}
+    for view in np.unique(views[~pd.isna(views)]):
+        mask = (views == view) & ~np.isnan(truth) & ~np.isnan(scores)
+        positives = int((truth[mask] == 1).sum())
+        negatives = int((truth[mask] == 0).sum())
+        if positives < min_positives or negatives < min_negatives:
+            unsupported[str(view)] = f"{positives} positives, {negatives} negatives"
+    return unsupported
+
+
 def fit_view_temperatures(
     scores: np.ndarray,
     truth: np.ndarray,
@@ -239,18 +265,18 @@ def fit_view_temperatures(
     those three patients, and applying it to that view's test set would inject noise
     dressed as a correction.
 
-    The pooled temperature is retained under ``"__pooled__"`` so every fallback is
-    recorded and can be reported rather than left silent.
+    The pooled temperature is retained under ``"__pooled__"``. :func:`calibrate_fold`
+    records which views used it, as ``view_fallbacks``.
     """
     pooled = fit_temperature(scores, truth)
     temperatures: dict[str, float] = {"__pooled__": pooled}
+    unsupported = _unsupported_views(scores, truth, views, min_positives=min_positives,
+                                     min_negatives=min_negatives)
     for view in np.unique(views[~pd.isna(views)]):
-        mask = (views == view) & ~np.isnan(truth) & ~np.isnan(scores)
-        positives = int((truth[mask] == 1).sum())
-        negatives = int((truth[mask] == 0).sum())
-        if positives < min_positives or negatives < min_negatives:
+        if str(view) in unsupported:
             temperatures[str(view)] = pooled
             continue
+        mask = (views == view) & ~np.isnan(truth) & ~np.isnan(scores)
         temperatures[str(view)] = fit_temperature(scores[mask], truth[mask])
     return temperatures
 
@@ -424,6 +450,14 @@ def calibrate_fold(
                 # Falling back to T = 1 when the pooled fit or any per-view fit fails
                 per_view = {"__pooled__": 1.0}
                 result.fallbacks[label] = str(exc)
+            else:
+                unsupported = _unsupported_views(
+                    scores, truth, views, min_positives=min_positives_per_view,
+                    min_negatives=min_negatives_per_view,
+                )
+                if unsupported:
+                    result.view_fallbacks[label] = "; ".join(
+                        f"{view}: {counts}" for view, counts in unsupported.items())
             result.temperatures[label] = per_view
             calibrated = _apply_by_view(scores, views, per_view)
 

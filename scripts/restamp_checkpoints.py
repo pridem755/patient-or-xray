@@ -53,6 +53,8 @@ from pxr.config import load_config
 from pxr.data.splits import fold_membership, membership_fingerprint, split_fingerprint
 from pxr.model.train import (
     CheckpointProvenance,
+    TrainError,
+    read_checkpoint,
     training_config_from,
     training_settings_differ,
 )
@@ -61,6 +63,7 @@ SITE = "mimic-cxr"
 
 
 def main() -> int:
+    """Run the re-stamp and return the process exit code."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default="config/study_config.yaml")
     ap.add_argument("--apply", action="store_true",
@@ -73,7 +76,7 @@ def main() -> int:
     import torch
 
     cfg = load_config(args.config)
-    root = Path(cfg.paths["drive_root"])
+    root = cfg.require_root()
     cohorts, splits, models = (root / cfg.paths[k] for k in ("cohorts", "splits", "models"))
     train_cfg = training_config_from(cfg)
 
@@ -111,9 +114,10 @@ def main() -> int:
             skipped.append((path.name, "absent"))
             continue
 
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        if not isinstance(payload, dict) or "provenance" not in payload:
-            refused.append((path.name, "no provenance recorded"))
+        try:
+            payload = read_checkpoint(path)
+        except TrainError as exc:
+            refused.append((path.name, str(exc)))
             continue
         prov = CheckpointProvenance(**payload["provenance"])
 
@@ -140,7 +144,7 @@ def main() -> int:
 
         restamped.append((path.name, prov.cohort_hash, cfg.cohort_hash))
         if args.apply:
-            shutil.copy2(path, path.with_suffix(".pt.pre-restamp"))
+            keep_original(path, path.with_suffix(".pt.pre-restamp"))
             payload["provenance"]["cohort_hash"] = cfg.cohort_hash
             torch.save(payload, path)
             migrate_history(models, SITE, fold, cfg.cohort_hash,
@@ -165,6 +169,12 @@ def main() -> int:
     return 0
 
 
+def keep_original(path: Path, backup: Path) -> None:
+    """Back a file up once, so a later re-stamp cannot replace the true original."""
+    if not backup.exists():
+        shutil.copy2(path, backup)
+
+
 def migrate_history(models: Path, site: str, fold: int, cohort_hash: str,
                     split_fp: str, membership_fp: str) -> None:
     """Stamp an existing history with the provenance the checkpoint just proved.
@@ -178,13 +188,14 @@ def migrate_history(models: Path, site: str, fold: int, cohort_hash: str,
     if not path.exists():
         return
     frame = pd.read_csv(path)
-    shutil.copy2(path, path.with_suffix(".csv.pre-restamp"))
+    keep_original(path, path.with_suffix(".csv.pre-restamp"))
     frame.assign(site=site, fold=fold, cohort_hash=cohort_hash,
                  split_fingerprint=split_fp,
                  membership_fingerprint=membership_fp).to_csv(path, index=False)
 
 
 def fail(message: str) -> int:
+    """Report why the re-stamp stopped and return a failure code."""
     print(f"\nSTOP: {message}")
     return 1
 

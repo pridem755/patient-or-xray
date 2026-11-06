@@ -459,6 +459,7 @@ def verify_manifest(
     if names.empty:
         raise CohortBuildError(f"{site}: image_manifest is empty")
 
+    min_match_rate = float(cfg.cohort.get("min_manifest_match_rate", 0.95))
     spec = cfg.sites[site]
     depth = int(spec.get("image_key_depth", 1))
     pattern = spec.get("image_key_pattern")
@@ -494,7 +495,7 @@ def verify_manifest(
         (
             "held_matched",
             f"{len(matched) / len(held):.1%}" if held else "0.0%",
-            bool(held) and len(matched) / len(held) >= 0.95,
+            bool(held) and len(matched) / len(held) >= min_match_rate,
             f"unmatched e.g. {unmatched_examples}" if unmatched_examples else "",
         ),
         (

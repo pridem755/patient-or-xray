@@ -1,24 +1,24 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
-      # CPU torch. The training and checkpoint-provenance tests open with
-      # importorskip("torch"); without it they are collected, skipped, and the run
-      # still reports success while the model layer goes entirely unexercised.
-      # That is how the provenance suite went dark once already.
+      # Installing CPU torch: without it the model tests skip and the run still passes
       - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[dev]"
 
       - run: ruff check .
 
-      # Fail if the model tests are not actually running, whatever the reason.
+      # Failing if the model tests are not collected
       - name: refuse a silently skipped model layer
         run: |
           python - <<'PY'

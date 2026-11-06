@@ -232,6 +232,16 @@ def assign_folds(
 DEFAULT_MIN_VAL_STRATUM = 7
 
 
+def _validation_strata(development: pd.DataFrame, stratify_by: list[str]) -> list[tuple]:
+    """Validation strata, refusing an absent column rather than quietly stratifying on less."""
+    missing = [c for c in stratify_by if c not in development.columns]
+    if missing:
+        raise SplitError(f"cannot stratify validation on absent column(s): {missing}")
+    if not stratify_by:
+        return [((), development)]
+    return list(development.groupby(stratify_by, observed=True, dropna=False))
+
+
 def plan_validation_allocation(
     development: pd.DataFrame,
     *,
@@ -271,12 +281,7 @@ def plan_validation_allocation(
         One row per stratum: size, exact target, allocation, and whether it was
         skipped - so a notebook can report what was excluded.
     """
-    present = [c for c in stratify_by if c in development.columns]
-    groups = (
-        list(development.groupby(present, observed=True, dropna=False))
-        if present
-        else [((), development)]
-    )
+    groups = _validation_strata(development, stratify_by)
 
     rows = []
     for key, block in groups:
@@ -397,13 +402,7 @@ def fold_membership(
     allocation = dict(zip(plan["stratum"], plan["n_val"], strict=True))
 
     rng = np.random.default_rng(seed + fold)
-    present = [c for c in val_stratify_by if c in development.columns]
-    groups = (
-        list(development.groupby(present, observed=True, dropna=False))
-        if present
-        else [((), development)]
-    )
-    for key, block in groups:
+    for key, block in _validation_strata(development, val_stratify_by):
         key = key if isinstance(key, tuple) else (key,)
         n_val = int(allocation.get(key, 0))
         if n_val == 0:
