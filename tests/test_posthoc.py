@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -13,12 +14,14 @@ import pytest
 from pxr.config import ConfigError, _validate, compute_scoped_hash, load_config
 from pxr.provenance import (
     ProvenanceError,
+    atomic_write,
     clear_partial_run,
     compare_estimates,
     decision_flips,
     file_manifest,
     quarantine,
     refuse_overwrite,
+    replace_derived,
     require_tested,
     verify_held_out_rows,
     verify_score_partition,
@@ -596,3 +599,87 @@ class TestNotebooks:
         assert "clear_partial_run(" in source
         assert "require_disjoint(" in source
         assert ".unlink(" not in source
+
+
+class TestReplacingDerivedOutputs:
+    @staticmethod
+    def write(text):
+        return lambda path: path.write_text(text)
+
+    @pytest.fixture
+    def saved(self, tmp_path):
+        paths = [tmp_path / "decisions_s_a_h.parquet", tmp_path / "calibration_s_a_h.csv"]
+        for path in paths:
+            path.write_text("old")
+        return paths
+
+    def test_old_versions_are_archived_and_logged(self, tmp_path, saved):
+        archive = replace_derived({path: self.write("new") for path in saved},
+                                  tmp_path / "replaced", reason="outdated")
+        assert all(path.read_text() == "new" for path in saved)
+        assert all((archive / path.name).read_text() == "old" for path in saved)
+        log = pd.read_csv(archive / "replacement_log.csv")
+        assert set(log["file"]) == {path.name for path in saved}
+        assert set(log["reason"]) == {"outdated"}
+        assert (log["previous_sha256"] != log["new_sha256"]).all()
+
+    @pytest.mark.parametrize("name", [
+        "shard_0000.npy", "index.parquet", "manifest.json", "cohort_mimic-cxr_h.parquet",
+        "folds_h.parquet", "fingerprints_h.csv", "mimic-cxr_fold0.pt",
+        "oof_mimic-cxr_h.parquet", "val_mimic-cxr_h.parquet",
+    ])
+    def test_anything_unapproved_is_refused(self, tmp_path, saved, name):
+        protected = tmp_path / name
+        protected.write_text("original")
+        with pytest.raises(ProvenanceError, match="not an approved derived output"):
+            replace_derived({saved[0]: self.write("new"), protected: self.write("new")},
+                            tmp_path / "replaced", reason="x")
+        assert protected.read_text() == "original" and saved[0].read_text() == "old"
+        assert not (tmp_path / "replaced").exists()
+
+    def test_a_write_that_dies_changes_nothing(self, tmp_path, saved):
+        def dies(path):
+            path.write_text("half")
+            raise OSError("disk full")
+
+        with pytest.raises(OSError, match="disk full"):
+            replace_derived({saved[0]: self.write("new"), saved[1]: dies},
+                            tmp_path / "replaced", reason="x")
+        assert all(path.read_text() == "old" for path in saved)
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(p.name for p in saved)
+
+    def test_a_failure_between_replacements_loses_nothing(self, tmp_path, saved, monkeypatch):
+        real, calls = os.replace, []
+
+        def fails_second(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("connection lost")
+            real(source, target)
+
+        monkeypatch.setattr("pxr.provenance.os.replace", fails_second)
+        with pytest.raises(OSError, match="connection lost"):
+            replace_derived({path: self.write("new") for path in saved},
+                            tmp_path / "replaced", reason="x")
+        (archive,) = (tmp_path / "replaced").iterdir()
+        assert all((archive / path.name).read_text() == "old" for path in saved)
+        assert (archive / "replacement_log.csv").exists()
+
+
+class TestAtomicWrite:
+    def test_a_finished_write_leaves_only_the_file(self, tmp_path):
+        target = tmp_path / "out.csv"
+        atomic_write(target, lambda path: path.write_text("whole"))
+        assert target.read_text() == "whole"
+        assert [p.name for p in tmp_path.iterdir()] == ["out.csv"]
+
+    def test_an_interrupted_write_leaves_no_target(self, tmp_path):
+        target = tmp_path / "out.csv"
+
+        def dies(path):
+            path.write_text("half")
+            raise OSError("disk full")
+
+        with pytest.raises(OSError, match="disk full"):
+            atomic_write(target, dies)
+        assert list(tmp_path.iterdir()) == []

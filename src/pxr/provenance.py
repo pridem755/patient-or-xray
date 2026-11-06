@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import platform
-from collections.abc import Iterable, Mapping
+import shutil
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 from importlib import metadata
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 __all__ = [
@@ -17,6 +21,10 @@ __all__ = [
     "refuse_overwrite",
     "quarantine",
     "clear_partial_run",
+    "saved_run_state",
+    "verify_new_outputs",
+    "atomic_write",
+    "replace_derived",
     "verify_held_out_rows",
     "verify_score_partition",
     "decision_flips",
@@ -28,6 +36,9 @@ __all__ = [
 RECORDED_PACKAGES: tuple[str, ...] = (
     "numpy", "pandas", "pyarrow", "scipy", "scikit-learn", "statsmodels", "torch", "torchvision",
 )
+
+
+REPLACEABLE_OUTPUTS: tuple[str, ...] = ("decisions_*.parquet", "calibration_*.csv")
 
 
 class ProvenanceError(RuntimeError):
@@ -126,6 +137,197 @@ def clear_partial_run(
             f"relies on them, then set recover=True to move them to {directory}."
         )
     return [quarantine(path, directory) for path in existing]
+
+
+def _saved_decisions_differ(
+    saved: pd.DataFrame,
+    fresh: pd.DataFrame,
+    *,
+    folds: pd.DataFrame,
+    split: str,
+    membership: Mapping[int, str],
+    labels: list[str],
+    tolerance: float,
+) -> list[str]:
+    """Ways whole saved decisions disagree with the partition or the fresh run."""
+    needed = {"patient_id", "fold", "split_fingerprint", "membership_fingerprint"}
+    for label in labels:
+        needed |= {f"{label}_true", f"{label}_calibrated", f"{label}_predicted"}
+    if needed - set(saved.columns):
+        return [f"decisions lack {sorted(needed - set(saved.columns))[:4]}"]
+
+    problems = []
+    if set(saved["split_fingerprint"]) != {split}:
+        problems.append(f"decisions carry split {sorted(set(saved['split_fingerprint']))}")
+    if not (saved["membership_fingerprint"] == saved["fold"].map(dict(membership))).all():
+        problems.append("decisions carry the wrong membership for their fold")
+    try:
+        verify_held_out_rows(saved, folds)
+        flips = decision_flips(saved, fresh, labels)
+    except ProvenanceError as exc:
+        return [*problems, str(exc)]
+    if flips["flips"].sum():
+        changed = flips[flips["flips"] > 0]
+        problems.append(f"{int(flips['flips'].sum())} decision(s) differ: "
+                        f"{dict(zip(changed['label'], changed['flips'], strict=True))}")
+
+    before, after = saved.sort_values("patient_id"), fresh.sort_values("patient_id")
+    for label in labels:
+        if not np.array_equal(before[f"{label}_true"].to_numpy(float),
+                              after[f"{label}_true"].to_numpy(float), equal_nan=True):
+            problems.append(f"{label}: ground truth differs")
+        if not np.allclose(before[f"{label}_calibrated"].to_numpy(float),
+                           after[f"{label}_calibrated"].to_numpy(float),
+                           rtol=0, atol=tolerance, equal_nan=True):
+            problems.append(f"{label}: calibrated scores differ by more than {tolerance}")
+    return problems
+
+
+def _saved_calibration_differs(
+    saved: pd.DataFrame, fresh: pd.DataFrame, *, tolerance: float
+) -> list[str]:
+    """Ways a whole saved calibration disagrees with the fresh run."""
+    keys = ["fold", "arm", "label"]
+    values = ["threshold", *[c for c in fresh.columns if c.startswith("T_")]]
+    if set(keys + values) - set(saved.columns):
+        return [f"calibration lacks {sorted(set(keys + values) - set(saved.columns))}"]
+    before, after = saved.sort_values(keys), fresh.sort_values(keys)
+    if before[keys].to_numpy().tolist() != after[keys].to_numpy().tolist():
+        return ["calibration holds different folds, arms or labels"]
+    return [f"calibration {column} differs by more than {tolerance}" for column in values
+            if not np.allclose(before[column].to_numpy(float), after[column].to_numpy(float),
+                               rtol=0, atol=tolerance, equal_nan=True)]
+
+
+def saved_run_state(
+    decisions_path: str | Path,
+    calibration_path: str | Path,
+    decisions: pd.DataFrame,
+    calibration: pd.DataFrame,
+    *,
+    folds: pd.DataFrame,
+    split: str,
+    membership: Mapping[int, str],
+    labels: list[str],
+    tolerance: float = 1e-6,
+) -> tuple[str, list[str]]:
+    """Compare saved outputs with the run just computed, without changing either.
+
+    Files existing does not show they finished, since a crash during the last write
+    leaves every name in place. Binary decisions must match exactly; ``tolerance``
+    covers floating-point noise in calibrated scores, temperatures and thresholds.
+
+    Returns
+    -------
+    (state, problems)
+        ``valid`` matches. ``damaged`` is unreadable or short, as an interrupted write
+        leaves it. ``different`` is whole but disagrees, which a rerun must not settle.
+    """
+    try:
+        saved_decisions = pd.read_parquet(decisions_path)
+        saved_calibration = pd.read_csv(calibration_path)
+    except (OSError, ValueError) as exc:
+        return "damaged", [f"unreadable: {exc}"]
+
+    short = [f"{name} hold {len(saved):,} of {len(fresh):,} rows"
+             for name, saved, fresh in (("decisions", saved_decisions, decisions),
+                                        ("calibration", saved_calibration, calibration))
+             if len(saved) < len(fresh)]
+    if short:
+        return "damaged", short
+
+    problems = [
+        *_saved_decisions_differ(saved_decisions, decisions, folds=folds, split=split,
+                                 membership=membership, labels=labels, tolerance=tolerance),
+        *_saved_calibration_differs(saved_calibration, calibration, tolerance=tolerance),
+    ]
+    return ("different", problems) if problems else ("valid", [])
+
+
+def verify_new_outputs(
+    decisions: pd.DataFrame,
+    calibration: pd.DataFrame,
+    *,
+    folds: pd.DataFrame,
+    split: str,
+    membership: Mapping[int, str],
+    labels: list[str],
+) -> None:
+    """Refuse fresh outputs that could not stand in for the files they would replace."""
+    problems = _saved_decisions_differ(decisions, decisions, folds=folds, split=split,
+                                       membership=membership, labels=labels, tolerance=0.0)
+    grid = {(fold, label) for fold in folds["fold"].unique() for label in labels}
+    if len(calibration) != len(grid) or set(
+            zip(calibration["fold"], calibration["label"], strict=True)) != grid:
+        problems.append("calibration does not hold one row per fold and label")
+    if problems:
+        raise ProvenanceError(f"new outputs failed their checks: {problems}")
+
+
+def _staging_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.writing")
+
+
+def atomic_write(path: str | Path, write: Callable[[Path], object]) -> None:
+    """Write through a sibling file, so ``path`` is only ever absent or whole."""
+    path = Path(path)
+    staging = _staging_path(path)
+    try:
+        write(staging)
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def replace_derived(
+    writers: Mapping[str | Path, Callable[[Path], object]],
+    directory: str | Path,
+    *,
+    reason: str,
+) -> Path:
+    """Replace approved derived outputs, keeping every previous version.
+
+    Each new file is staged and each old file copied and verified before the first
+    replacement, so a failure leaves the originals active or archived. The archive's
+    ``replacement_log.csv`` is written first and records both digests for each file.
+
+    Returns
+    -------
+    Path
+        The timestamped folder holding the previous versions and the log.
+    """
+    targets = {Path(path): write for path, write in writers.items()}
+    refused = [path.name for path in targets
+               if not any(fnmatch(path.name, pattern) for pattern in REPLACEABLE_OUTPUTS)]
+    if refused:
+        raise ProvenanceError(f"not an approved derived output, so not replaced: {refused}")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = Path(directory) / stamp
+    try:
+        for path, write in targets.items():
+            write(_staging_path(path))
+
+        archive.mkdir(parents=True)
+        rows = []
+        for path in targets:
+            previous = ""
+            if path.exists():
+                shutil.copy2(path, archive / path.name)
+                previous = _sha256(path)
+                if _sha256(archive / path.name) != previous:
+                    raise ProvenanceError(f"the backup of {path.name} does not match it")
+            rows.append({"replaced_utc": stamp, "file": path.name, "reason": reason,
+                         "previous_sha256": previous,
+                         "new_sha256": _sha256(_staging_path(path))})
+        pd.DataFrame(rows).to_csv(archive / "replacement_log.csv", index=False)
+
+        for path in targets:
+            os.replace(_staging_path(path), path)
+    finally:
+        for path in targets:
+            _staging_path(path).unlink(missing_ok=True)
+    return archive
 
 
 def verify_held_out_rows(

@@ -154,7 +154,8 @@ With access to them, and without retraining:
 | `trained under fold mapping` or `folds match but` | The partition changed since training | Restore the partition, or retrain that fold. Do not restamp |
 | `trained on cohort ...` | The cohort stamp moved | Run `scripts/restamp_checkpoints.py --dry-run` |
 | `could not be read as a checkpoint` | Truncated file, or one holding more than tensors and plain values | Treat it as damaged or untrusted; restore or retrain |
-| `refusing to overwrite` or `stopped while writing` | Notebook 08 outputs already exist or are partial | Keep a finished run; set `RECOVER_PARTIAL_RUN = True` for a partial one |
+| `stopped while writing` or `are damaged` | Notebook 08 was interrupted while writing | Set `RECOVER_PARTIAL_RUN = True` to move those outputs aside and write them again |
+| `whole but differ from this run` | Saved notebook 08 outputs do not match a fresh calculation | Read the listed differences. If the saved files are outdated, set `OVERWRITE_DERIVED_OUTPUTS = True`, then rerun notebooks 09 and 11 |
 | `[uncalibrated: ...]` in notebook 08 | Too few explicit negatives for a label | Expected for some labels; the label stays at `T = 1` |
 | `No module named 'torch'` | The `train` extra is not installed | `pip install -e ".[train]"` |
 
@@ -596,7 +597,7 @@ The repository includes a substantial automated regression suite covering both c
 At the latest QA checkpoint:
 
 ```text
-921 passed
+953 passed
 5 skipped
 ruff clean
 ```

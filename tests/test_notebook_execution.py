@@ -417,11 +417,104 @@ class TestValidationBelongsToItsModel:
 
 
 class TestNotebook08Reruns:
-    def test_a_finished_run_is_never_replaced(self, tmp_path, tree):
+    RECOVER = {"RECOVER_PARTIAL_RUN = False": "RECOVER_PARTIAL_RUN = True"}
+
+    @staticmethod
+    def saved(root) -> dict[str, bytes]:
+        cfg = config(root)
+        found = [*outputs(root, "scores").glob(f"decisions_*_{cfg.model_hash}.parquet"),
+                 *outputs(root, "calibration").glob(f"calibration_*_{cfg.model_hash}.csv")]
+        assert len(found) == 4
+        return {path.name: path.read_bytes() for path in found}
+
+    @staticmethod
+    def calibration_file(root, arm="view") -> Path:
+        cfg = config(root)
+        name = f"calibration_{cfg.training_sites[0]}_{arm}_{cfg.model_hash}.csv"
+        return outputs(root, "calibration") / name
+
+    @pytest.mark.parametrize("replace", [None, RECOVER])
+    def test_a_finished_run_is_reused_and_never_replaced(self, tmp_path, tree, replace):
         root = clone(tree, tmp_path)
-        with pytest.raises(ProvenanceError, match="refusing to overwrite"):
-            execute(NB08, root, replace={"RECOVER_PARTIAL_RUN = False":
-                                         "RECOVER_PARTIAL_RUN = True"})
+        before = self.saved(root)
+        execute(NB08, root, replace=replace)
+        assert self.saved(root) == before
+        assert not (outputs(root, "scores") / "quarantine").exists()
+
+    def test_older_calibration_files_without_the_view_columns_are_reused(self, tmp_path, tree):
+        root = clone(tree, tmp_path)
+        for arm in ("global", "view"):
+            path = self.calibration_file(root, arm)
+            pd.read_csv(path).drop(columns=["view_fallback", "view_fallback_reason"]).to_csv(
+                path, index=False)
+        before = self.saved(root)
+        execute(NB08, root)
+        assert self.saved(root) == before
+
+    @pytest.mark.parametrize("cut", ["csv", "parquet"])
+    def test_a_crash_in_the_last_write_stops_and_changes_nothing(self, tmp_path, tree, cut):
+        root = clone(tree, tmp_path)
+        path = self.interrupted(root, cut)
+        before = self.saved(root)
+        with pytest.raises(ProvenanceError, match="damaged"):
+            execute(NB08, root)
+        assert self.saved(root) == before and path.exists()
+
+    @pytest.mark.parametrize("cut", ["csv", "parquet"])
+    def test_recovery_moves_only_the_damaged_arm_aside(self, tmp_path, tree, cut):
+        root = clone(tree, tmp_path)
+        whole = {name: data for name, data in self.saved(root).items() if "_global_" in name}
+        self.interrupted(root, cut)
+        execute(NB08, root, replace=self.RECOVER)
+        after = self.saved(root)
+        assert {name: after[name] for name in whole} == whole
+        kept = list((outputs(root, "scores") / "quarantine").iterdir())
+        assert len(kept) == 2 and all("_view_" in path.name for path in kept)
+        execute(NB08, root)
+
+    def interrupted(self, root, cut) -> Path:
+        cfg = config(root)
+        name = f"decisions_{cfg.training_sites[0]}_view_{cfg.model_hash}.parquet"
+        path = self.calibration_file(root) if cut == "csv" else outputs(root, "scores") / name
+        data = path.read_bytes()
+        path.write_bytes(data[:len(data) // 2])
+        return path
+
+    @pytest.mark.parametrize("replace", [None, RECOVER])
+    def test_a_whole_file_that_differs_is_never_moved(self, tmp_path, tree, replace):
+        root = clone(tree, tmp_path)
+        path = self.calibration_file(root)
+        frame = pd.read_csv(path)
+        frame.assign(threshold=frame["threshold"] + 0.01).to_csv(path, index=False)
+        before = self.saved(root)
+        with pytest.raises(ProvenanceError, match="differ from this run"):
+            execute(NB08, root, replace=replace)
+        assert self.saved(root) == before
+        assert not (outputs(root, "scores") / "quarantine").exists()
+
+    def test_one_changed_decision_is_found(self, tmp_path, tree):
+        root = clone(tree, tmp_path)
+        label = f"{next(iter(SPEC))}_predicted"
+
+        def flip(frame):
+            frame.loc[frame.index[0], label] = 1 - frame[label].iloc[0]
+            return frame
+
+        rewrite(decisions_file(root), flip)
+        with pytest.raises(ProvenanceError, match="differ from this run"):
+            execute(NB08, root)
+
+    def test_decisions_from_another_partition_are_found(self, tmp_path, tree):
+        root = clone(tree, tmp_path)
+        rewrite(decisions_file(root), lambda f: f.assign(split_fingerprint="STALE"))
+        with pytest.raises(ProvenanceError, match="differ from this run"):
+            execute(NB08, root)
+
+    def test_a_missing_patient_is_damage_not_a_clean_run(self, tmp_path, tree):
+        root = clone(tree, tmp_path)
+        rewrite(decisions_file(root), lambda f: f.iloc[1:])
+        with pytest.raises(ProvenanceError, match="damaged"):
+            execute(NB08, root)
 
     def orphaned(self, tmp_path, tree) -> Path:
         """The state the original crash left: one decisions file and nothing else."""
@@ -443,6 +536,87 @@ class TestNotebook08Reruns:
                                      "RECOVER_PARTIAL_RUN = True"})
         assert len(list((outputs(root, "scores") / "quarantine").iterdir())) == 1
         assert len(list(outputs(root, "calibration").glob("calibration_*.csv"))) == 2
+
+    OVERWRITE = {"OVERWRITE_DERIVED_OUTPUTS = False": "OVERWRITE_DERIVED_OUTPUTS = True"}
+
+    def outdated(self, tmp_path, tree) -> Path:
+        root = clone(tree, tmp_path)
+        path = self.calibration_file(root)
+        frame = pd.read_csv(path)
+        frame.assign(threshold=frame["threshold"] + 0.01).to_csv(path, index=False)
+        return root
+
+    def test_overwriting_is_off_unless_chosen(self, tmp_path, tree):
+        root = self.outdated(tmp_path, tree)
+        before = self.saved(root)
+        with pytest.raises(ProvenanceError, match="OVERWRITE_DERIVED_OUTPUTS = True"):
+            execute(NB08, root)
+        assert self.saved(root) == before
+
+    def test_overwriting_replaces_the_arm_that_differs_and_keeps_the_old_one(
+            self, tmp_path, tree):
+        root = self.outdated(tmp_path, tree)
+        before = self.saved(root)
+        execute(NB08, root, replace=self.OVERWRITE)
+        after = self.saved(root)
+
+        changed = {name for name in after if after[name] != before[name]}
+        name = self.calibration_file(root).name
+        assert name in changed and all("_view_" in item for item in changed)
+        (archive,) = (outputs(root, "scores") / "replaced").iterdir()
+        assert (archive / name).read_bytes() == before[name]
+        log = pd.read_csv(archive / "replacement_log.csv")
+        assert set(log["file"]) == {item for item in before if "_view_" in item}
+        assert log["reason"].str.startswith("different").all()
+        execute(NB08, root)
+
+    def test_overwriting_a_matching_run_changes_nothing(self, tmp_path, tree):
+        root = clone(tree, tmp_path)
+        before = self.saved(root)
+        execute(NB08, root, replace=self.OVERWRITE)
+        assert self.saved(root) == before
+        assert not (outputs(root, "scores") / "replaced").exists()
+
+    def test_overwriting_repairs_a_partial_run_and_archives_what_was_there(
+            self, tmp_path, tree):
+        root = self.orphaned(tmp_path, tree)
+        execute(NB08, root, replace=self.OVERWRITE)
+        assert len(self.saved(root)) == 4
+        kept = list((outputs(root, "scores") / "replaced").glob("*/decisions_*"))
+        assert len(kept) == 1
+        execute(NB08, root)
+
+    def test_overwriting_touches_only_this_stage(self, tmp_path, tree):
+        root = self.outdated(tmp_path, tree)
+        cfg = config(root)
+        scores = outputs(root, "scores")
+        kept = [*cfg.drive_path("cohorts").glob("*"), *outputs(root, "splits").glob("*"),
+                *scores.glob("oof_*"), *scores.glob("val_*")]
+        before = {path: path.read_bytes() for path in kept if path.is_file()}
+        assert len(before) > 3
+        execute(NB08, root, replace=self.OVERWRITE)
+        assert {path: path.read_bytes() for path in before} == before
+
+    def test_overwriting_refuses_a_pin_later_notebooks_would_follow(self, tmp_path, tree):
+        root = self.outdated(tmp_path, tree)
+        path = root / "config" / "study_config.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data["posthoc"]["source_hashes"]["model"] = "a1b2c3d4e5f6"
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        before = self.saved(root)
+        with pytest.raises(ProvenanceError, match="source_hashes.model"):
+            execute(NB08, root, replace=self.OVERWRITE)
+        assert self.saved(root) == before
+
+    def test_new_outputs_that_fail_their_checks_replace_nothing(self, tmp_path, tree):
+        root = self.outdated(tmp_path, tree)
+        before = self.saved(root)
+        broken = dict(self.OVERWRITE)
+        broken["stamped = {}\n"] = ("calibrations = {key: frame.iloc[1:] "
+                                    "for key, frame in calibrations.items()}\nstamped = {}\n")
+        with pytest.raises(ProvenanceError, match="new outputs failed"):
+            execute(NB08, root, replace=broken)
+        assert self.saved(root) == before
 
     def test_unverifiable_validation_scores_are_moved_not_deleted(self, tmp_path, tree):
         root = clone(tree, tmp_path)
