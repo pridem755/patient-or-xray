@@ -1,3 +1,5 @@
+"""Primary AP-PA disparity analysis, standardisation and multiplicity control."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -194,9 +196,7 @@ class StandardisedGap:
         }
 
 
-# --------------------------------------------------------------------------- #
-# Vectorised core
-# --------------------------------------------------------------------------- #
+# --- Vectorised core ---
 
 
 def _as_arrays(
@@ -262,9 +262,7 @@ def _gaps_from_arrays(
     return raw, standardised
 
 
-# --------------------------------------------------------------------------- #
-# Rates and gaps
-# --------------------------------------------------------------------------- #
+# --- Rates and gaps ---
 
 
 def false_negative_rate(frame: pd.DataFrame, label: str) -> float:
@@ -341,9 +339,7 @@ def within_view_gaps(
     ]
 
 
-# --------------------------------------------------------------------------- #
-# Standardisation
-# --------------------------------------------------------------------------- #
+# --- Standardisation ---
 
 
 def reference_distribution(
@@ -625,9 +621,7 @@ def bootstrap_gap_ci(
 
 
 
-# --------------------------------------------------------------------------- #
-# Primary analysis: acquisition as the exposure
-# --------------------------------------------------------------------------- #
+# --- Primary analysis: acquisition as the exposure ---
 
 
 def add_age_band(
@@ -815,7 +809,7 @@ def analyse_acquisition(
     max_reweight_ratio: float = MAX_REWEIGHT_RATIO,
     max_dropped_share: float = MAX_DROPPED_SHARE,
 ) -> AcquisitionAnalysis:
-    """The study's primary analysis: is it the patient, or is it the X-ray?
+    """Estimate the raw and standardised AP-PA gaps and the change between them.
 
     Three quantities, from one pass over the disease-positive patients:
 
@@ -915,7 +909,7 @@ def analyse_acquisition(
     for _ in range(replicates):
         order = rng.integers(0, n, n)
         r, st, dropped = gaps(order)
-        # Preserve valid raw replicates independently of standardisation.
+        # Preserving valid raw replicates independently of standardisation
         if not np.isnan(r):
             raw_draws.append(r)
         if np.isnan(r) or np.isnan(st):
@@ -961,7 +955,7 @@ def analyse_acquisition(
                 "standardised estimate rests on an unstable stratification"
             )
             standardised.positivity_ok = False
-    # Treat wholesale replicate loss as a positivity failure, not a narrow interval.
+    # Treating wholesale replicate loss as a positivity failure, not a narrow interval
     discarded = replicates - len(delta_draws)
     if discarded:
         share = discarded / max(1, replicates)
@@ -979,9 +973,7 @@ def analyse_acquisition(
                                standardised=standardised, support=support, notes=notes)
 
 
-# --------------------------------------------------------------------------- #
-# Interaction 
-# --------------------------------------------------------------------------- #
+# --- Interaction ---
 
 
 def interaction_model(
@@ -1071,9 +1063,7 @@ def interaction_model(
     return summary
 
 
-# --------------------------------------------------------------------------- #
-# Multiplicity
-# --------------------------------------------------------------------------- #
+# --- Multiplicity ---
 
 
 def two_proportion_test(
@@ -1129,7 +1119,7 @@ def two_proportion_test(
         z = (rate_b - rate_a) / se
         p_value = float(2 * norm.sf(abs(z)))
 
-    # Apply unpooled variance to the interval; the test uses pooled.
+    # Applying unpooled variance to the interval; the test uses pooled
     se_unpooled = np.sqrt(
         rate_a * (1 - rate_a) / n_a + rate_b * (1 - rate_b) / n_b
     )
@@ -1220,7 +1210,7 @@ def holm_correct(p_values: list[float], alpha: float = 0.05) -> pd.DataFrame:
     for rank, idx in enumerate(order):
         running = max(running, (m - rank) * values[idx])
         adjusted[idx] = min(1.0, running)
-    
+
     return pd.DataFrame({
         "p_value": values, "p_adjusted": adjusted,
         "reject": adjusted <= alpha + _ALPHA_TOLERANCE,
@@ -1249,9 +1239,7 @@ def benjamini_hochberg(p_values: list[float], alpha: float = 0.05) -> pd.DataFra
     })
 
 
-# --------------------------------------------------------------------------- #
-# One label, one site, one contrast
-# --------------------------------------------------------------------------- #
+# --- One label, one site, one contrast ---
 
 
 @dataclass

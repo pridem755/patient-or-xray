@@ -1,3 +1,5 @@
+"""Structural checks on built cohort artifacts."""
+
 from __future__ import annotations
 
 import re
@@ -123,9 +125,7 @@ class ContractError(AssertionError):
         super().__init__(report.summary())
 
 
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
+# --- Constants ---
 
 #: Columns every cohort table must carry, with the dtype family each must satisfy.
 COHORT_REQUIRED_COLUMNS: dict[str, str] = {
@@ -142,7 +142,7 @@ COHORT_REQUIRED_COLUMNS: dict[str, str] = {
 VALID_VIEWS: frozenset[str] = frozenset({"AP", "PA"})
 VALID_SEX: frozenset[str] = frozenset({"Male", "Female"})
 
-#: config_hash is the first 12 hex characters of the SHA-256 of study_config.yaml.
+#: The cohort config_hash column holds the 12-character scoped cohort_hash.
 CONFIG_HASH_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
 _NO_FINDING = "No Finding"
@@ -176,7 +176,7 @@ def _is_blank(series: pd.Series) -> pd.Series:
 
 def _dtype_ok(series: pd.Series, kind: str) -> bool:
     if kind == "id":
-        # Permit site-native identifier types; semantics are checked separately.
+        # Permitting site-native identifier types; semantics are checked separately
         return True
     if kind == "numeric":
         return pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
@@ -189,9 +189,7 @@ def _dtype_ok(series: pd.Series, kind: str) -> bool:
     raise ValueError(f"unknown dtype kind: {kind}")  # pragma: no cover
 
 
-# --------------------------------------------------------------------------- #
-# Checks
-# --------------------------------------------------------------------------- #
+# --- Checks ---
 
 
 def check_frame_shape(df: pd.DataFrame) -> list[Violation]:
@@ -285,7 +283,7 @@ def check_identifiers(df: pd.DataFrame, shape: CohortShape) -> list[Violation]:
                 )
             )
 
-    # Reject blank identifiers: non-null but meaningless.
+    # Rejecting blank identifiers: non-null but meaningless
     for col in ("patient_id", "study_id", "image_id", "site", "config_hash"):
         if col not in df.columns:
             continue
@@ -300,7 +298,7 @@ def check_identifiers(df: pd.DataFrame, shape: CohortShape) -> list[Violation]:
                 )
             )
 
-    # Verify each study belongs to exactly one patient.
+    # Verifying each study belongs to exactly one patient
     if {"patient_id", "study_id"} <= set(df.columns):
         per_study = df.groupby("study_id", observed=True)["patient_id"].nunique()
         offenders = per_study[per_study > 1]
@@ -345,7 +343,7 @@ def check_provenance(
             )
             continue
         if len(observed) == 0:
-            continue  # Defer nullness reporting to check_columns.
+            continue  # Deferring nullness reporting to check_columns
         value = observed[0]
         if expected is not None and str(value) != str(expected):
             out.append(
@@ -469,7 +467,7 @@ def check_no_finding_consistency(
     if _NO_FINDING not in df.columns:
         return out
 
-    # Exclude equipment from both sides: a support device is hardware, not a finding.
+    # Excluding equipment from both sides: a support device is hardware, not a finding
     disease = [
         lab for lab in observation_labels
         if lab != _NO_FINDING and lab not in _NON_PATHOLOGY and lab in df.columns
@@ -601,9 +599,7 @@ def check_inferential_cells(
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Entry points
-# --------------------------------------------------------------------------- #
+# --- Entry points ---
 
 
 def _validate(
@@ -625,7 +621,7 @@ def _validate(
     obs = list(observation_labels) if observation_labels is not None else list(analysis_labels)
 
     violations = check_frame_shape(df)
-    # Reject duplicate column names before any column-dependent check runs.
+    # Rejecting duplicate column names before any column-dependent check runs
     if not any(v.check == "frame.duplicate_columns" for v in violations):
         violations += check_columns(df, analysis_labels)
         violations += check_identifiers(df, shape)
@@ -729,9 +725,7 @@ def validate_repeated_image_cohort(
     )
 
 
-# --------------------------------------------------------------------------- #
-# Reporting tables
-# --------------------------------------------------------------------------- #
+# --- Reporting tables ---
 
 
 def cohort_integrity_stats(df: pd.DataFrame, labels: list[str]) -> pd.DataFrame:

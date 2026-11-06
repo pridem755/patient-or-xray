@@ -1,1 +1,1 @@
-"""pxr.stats — see module docstrings; implementations added incrementally."""
+"""pxr.stats — power, calibration, disparity and performance statistics."""

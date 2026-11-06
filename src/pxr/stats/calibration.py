@@ -1,3 +1,5 @@
+"""Temperature scaling, operating thresholds and calibration diagnostics."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -73,9 +75,7 @@ class FoldCalibration:
         return pd.DataFrame(rows)
 
 
-# --------------------------------------------------------------------------- #
-# Temperature scaling
-# --------------------------------------------------------------------------- #
+# --- Temperature scaling ---
 
 
 def _require_probabilities(scores: np.ndarray, source: str) -> None:
@@ -163,7 +163,7 @@ def fit_temperature(
 
     def negative_log_likelihood(log_t: float) -> float:
         scaled = logits / np.exp(log_t)
-        # Compute in log-space; exponentiating first overflows for confident scores.
+        # Computing in log-space; exponentiating first overflows for confident scores
         return float(np.mean(np.logaddexp(0, scaled) - y * scaled))
 
     result = minimize_scalar(
@@ -179,7 +179,7 @@ def fit_temperature(
             "stand behind."
         )
     temperature = float(np.exp(result.x))
-    # Reject a temperature on the search bound: the likelihood was still improving.
+    # Rejecting a temperature on the search bound: the likelihood was still improving
     at_lower = temperature <= bounds[0] * 1.001
     at_upper = temperature >= bounds[1] * 0.999
     if at_lower or at_upper:
@@ -192,7 +192,7 @@ def fit_temperature(
 
 
 def apply_temperature(scores: np.ndarray, temperature: float) -> np.ndarray:
-    """Rescale probabilities by ``temperature``, leaving their order intact."""
+    """Rescale probabilities by ``temperature``, preserving order inside the logit clip."""
     if temperature <= 0:
         raise CalibrationError(f"temperature must be positive, got {temperature}")
     return _sigmoid(_to_logit(scores) / temperature)
@@ -255,9 +255,7 @@ def fit_view_temperatures(
     return temperatures
 
 
-# --------------------------------------------------------------------------- #
-# Thresholds
-# --------------------------------------------------------------------------- #
+# --- Thresholds ---
 
 
 def select_threshold(
@@ -300,7 +298,7 @@ def select_threshold(
             raise CalibrationError(
                 f"target_sensitivity must lie in (0, 1], got {target_sensitivity}"
             )
-        # Search observed scores, not a quantile, so the cut point is one a patient scored.
+        # Searching observed scores, not a quantile, so the cut point is one a patient scored
         candidates = np.unique(p)
         sensitivities = (positives[:, None] >= candidates[None, :]).mean(axis=0)
         meeting = candidates[sensitivities >= target_sensitivity]
@@ -324,9 +322,7 @@ def select_threshold(
     raise CalibrationError(f"unknown threshold rule: {rule!r}")
 
 
-# --------------------------------------------------------------------------- #
-# Per-fold pipeline
-# --------------------------------------------------------------------------- #
+# --- Per-fold pipeline ---
 
 
 def calibrate_fold(
@@ -425,13 +421,13 @@ def calibrate_fold(
             except CalibrationError as exc:
                 if uncalibratable != "identity":
                     raise
-                # Reject per-view fits once the pooled fit has failed.
+                # Falling back to T = 1 when the pooled fit or any per-view fit fails
                 per_view = {"__pooled__": 1.0}
                 result.fallbacks[label] = str(exc)
             result.temperatures[label] = per_view
             calibrated = _apply_by_view(scores, views, per_view)
 
-        # Apply one threshold per fold-label pair so the arms differ in calibration alone.
+        # Applying one threshold per fold-label pair so the arms differ in calibration alone
         threshold, achieved = select_threshold(
             calibrated, truth, target_sensitivity=target_sensitivity, rule=threshold_rule
         )
@@ -544,9 +540,7 @@ def threshold_sensitivity(
     return pd.DataFrame(rows), decisions
 
 
-# --------------------------------------------------------------------------- #
-# Diagnostics
-# --------------------------------------------------------------------------- #
+# --- Diagnostics ---
 
 
 def expected_calibration_error(

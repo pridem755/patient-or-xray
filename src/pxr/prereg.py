@@ -1,3 +1,5 @@
+"""Rendering of the analysis plan from the configuration and label tiers."""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -77,7 +79,7 @@ def render_analysis_plan(
     thresh = cfg.analysis["threshold_rule"]
     boot = cfg.analysis["bootstrap"]
 
-    # Reject a plan missing the tier-sensitivity analysis the frozen design promises.
+    # Rejecting a plan missing the tier-sensitivity analysis the frozen design promises
     if require_sensitivity and (sensitivity is None or sensitivity.empty):
         raise PreregError(
             "the tier-sensitivity table is missing, so the analysis plan cannot be "

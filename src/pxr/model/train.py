@@ -1,3 +1,5 @@
+"""Model training, prediction and checkpoint provenance."""
+
 from __future__ import annotations
 
 import json
@@ -57,7 +59,7 @@ class TrainConfig:
     rotation_degrees: float = 5.0
     translate_fraction: float = 0.05
     scale_range: tuple[float, float] = (0.95, 1.05)
-    horizontal_flip: bool = False        # Prohibit flip; see module docstring.
+    horizontal_flip: bool = False        # Prohibited: flipping reverses laterality
     num_workers: int = 2
     seed: int = 42
 
@@ -164,9 +166,7 @@ class CheckpointProvenance:
             )
 
 
-# --------------------------------------------------------------------------- #
-# Training-configuration provenance
-# --------------------------------------------------------------------------- #
+# --- Training-configuration provenance ---
 
 #: Settings that determine the trained weights.
 MODEL_DETERMINING: tuple[str, ...] = (
@@ -215,7 +215,7 @@ def training_settings_differ(
         if name not in recorded:
             out.append(f"{name} absent from the recorded configuration")
             continue
-        # Compare as strings: train_fold stores str(value).
+        # Comparing as strings: train_fold stores str(value)
         now, then = str(getattr(config, name)), str(recorded[name])
         if now != then:
             out.append(f"{name} was {then}, configuration now says {now}")
@@ -386,9 +386,7 @@ class TrainingHistory:
         )
 
 
-# --------------------------------------------------------------------------- #
-# Metrics and loss
-# --------------------------------------------------------------------------- #
+# --- Metrics and loss ---
 
 
 def positive_weights(
@@ -467,7 +465,7 @@ def masked_bce_loss(logits, targets, pos_weight=None):
 
     observed = ~torch.isnan(targets)
     if not observed.any():
-        return logits.sum() * 0.0     # Preserve the graph for an empty batch.
+        return logits.sum() * 0.0     # Preserving the graph for an empty batch
 
     safe = torch.nan_to_num(targets, nan=0.0)
     per_element = F.binary_cross_entropy_with_logits(
@@ -477,9 +475,7 @@ def masked_bce_loss(logits, targets, pos_weight=None):
     return (per_element * observed).sum() / observed.sum()
 
 
-# --------------------------------------------------------------------------- #
-# Data
-# --------------------------------------------------------------------------- #
+# --- Data ---
 
 
 class CachedImageDataset:
@@ -531,7 +527,7 @@ class CachedImageDataset:
         row = self.frame.iloc[idx]
         pixels = read_images(self.cache, [row["image_id"]])[0]
 
-        # Normalize uint8 to [0,1], then apply ImageNet statistics on three channels.
+        # Normalizing uint8 to [0,1], then applying ImageNet statistics on three channels
         image = torch.from_numpy(pixels).float().div_(255.0).unsqueeze(0)
         if self._transform is not None:
             image = self._transform(image)
@@ -548,9 +544,7 @@ class CachedImageDataset:
         return image, targets
 
 
-# --------------------------------------------------------------------------- #
-# Model
-# --------------------------------------------------------------------------- #
+# --- Model ---
 
 
 def build_model(architecture: str, n_labels: int, *, pretrained: bool = True):
@@ -576,9 +570,7 @@ def build_model(architecture: str, n_labels: int, *, pretrained: bool = True):
     raise TrainError(f"unsupported architecture: {architecture!r}")
 
 
-# --------------------------------------------------------------------------- #
-# Training
-# --------------------------------------------------------------------------- #
+# --- Training ---
 
 
 def _seed_worker(worker_id: int) -> None:
@@ -789,7 +781,7 @@ def train_fold(
             n_train=len(train_frame), n_val=len(val_frame),
         )
         save_checkpoint(model, provenance, directory, state=best_state)
-        # Record the checkpoint's provenance so a stale history cannot be quoted.
+        # Recording the checkpoint's provenance so a stale history cannot be quoted
         history.to_frame().assign(
             site=site, fold=fold, cohort_hash=cohort_hash,
             split_fingerprint=split_fingerprint,

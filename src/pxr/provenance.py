@@ -1,3 +1,5 @@
+"""Artifact integrity: manifests, overwrite guards and partition checks."""
+
 from __future__ import annotations
 
 import hashlib

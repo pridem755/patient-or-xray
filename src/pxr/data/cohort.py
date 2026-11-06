@@ -1,3 +1,5 @@
+"""Manifest-driven cohort construction."""
+
 from __future__ import annotations
 
 import re
@@ -134,9 +136,7 @@ class CohortBuildResult:
         )
 
 
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
+# --- Helpers ---
 
 
 def canonical_image_key(
@@ -215,9 +215,7 @@ def _require_schema(df: pd.DataFrame, cfg: Config, site: str) -> list[str]:
     return expected
 
 
-# --------------------------------------------------------------------------- #
-# Site loaders 
-# --------------------------------------------------------------------------- #
+# --- Site loaders ---
 
 
 def _load_mimic(cfg: Config, metadata_dir: Path, flow: CohortFlow) -> pd.DataFrame:
@@ -312,9 +310,7 @@ def load_site_metadata(
     return _LOADERS[site](cfg, Path(metadata_dir), flow or CohortFlow(site=site))
 
 
-# --------------------------------------------------------------------------- #
-# Shared pipeline
-# --------------------------------------------------------------------------- #
+# --- Shared pipeline ---
 
 
 def apply_uncertain_policy(df: pd.DataFrame, labels: Iterable[str], policy: str) -> pd.DataFrame:
@@ -570,7 +566,7 @@ def build_cohort(
     for message in build_warnings:
         warnings.warn(message, stacklevel=2)
 
-    # ---- restrict to the images actually held -------------------------------- #
+    # Restricting to the images actually held
     if image_manifest is None:
         message = (
             f"{site}: no image_manifest supplied, so the cohort is defined by metadata "
@@ -619,7 +615,7 @@ def build_cohort(
     if cfg.data["labels"].get("no_finding_policy", "derive") == "derive":
         df = _derive_no_finding(df, cfg, site)
 
-    # ---- classify every image, then split ------------------------------------ #
+    # Classifying every image, then splitting
     df = df.reset_index(drop=True)
     df["outcome"] = _classify(df, cfg)
 
@@ -650,7 +646,7 @@ def build_cohort(
     cohort = cohort.rename(columns={"view_raw": "view"})
     flow.record_frame("retained", cohort, "frontal AP/PA with usable demographics")
 
-    # ---- integrity: one image per patient (selection already done upstream) --- #
+    # Enforcing one image per patient; selection happens upstream
     dup = cohort["patient_id"][cohort["patient_id"].duplicated(keep=False)]
     if len(dup):
         raise CohortBuildError(

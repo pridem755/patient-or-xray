@@ -1,3 +1,5 @@
+"""Study configuration: loading, scoped hashes, accessors and cross-section validation."""
+
 from __future__ import annotations
 
 import hashlib
@@ -102,7 +104,7 @@ class Config:
     path: Path
     config_hash: str
 
-    # -- section accessors ------------------------------------------------- #
+    # --- Section accessors ---
 
     @property
     def exposure(self) -> str:
@@ -211,7 +213,7 @@ class Config:
     def analysis(self) -> dict:
         return self.data["analysis"]
 
-    # -- derived values ---------------------------------------------------- #
+    # --- Derived values ---
 
     @property
     def analysis_labels(self) -> list[str]:
@@ -347,9 +349,7 @@ class Config:
         return "_".join(parts) + f".{ext}"
 
 
-# --------------------------------------------------------------------------- #
-# Validation
-# --------------------------------------------------------------------------- #
+# --- Validation ---
 
 _REQUIRED_SECTIONS = (
     "meta",
@@ -377,7 +377,7 @@ def _validate(data: dict) -> None:
     if len(set(analysis)) != len(analysis):
         raise ConfigError("labels.analysis contains duplicates")
 
-    # Verify every analysis label resolves through each site's observation schema.
+    # Verifying every analysis label resolves through each site's observation schema
     schemas = labels.get("observation_schema") or {}
     harmon = labels.get("harmonisation") or {}
     for site, spec in data["sites"].items():
@@ -414,7 +414,7 @@ def _validate(data: dict) -> None:
         raise ConfigError(
             f"age_bins.edges starts at {edges[0]} but cohort.age_min is {age_min}"
         )
-    # Enforce a final edge above age_max so no retained patient falls outside a bin.
+    # Enforcing a final edge above age_max so no retained patient falls outside a bin
     if age_max is not None and edges[-1] <= age_max:
         raise ConfigError(
             f"age_bins.edges ends at {edges[-1]}, which does not cover cohort.age_max "
@@ -505,7 +505,7 @@ def _validate(data: dict) -> None:
         raise ConfigError(
             f"analysis.exposure_levels must name exactly two levels, got {levels}"
         )
-    # Enforce one exposure definition: eligible views and contrasted arms must agree.
+    # Enforcing one exposure definition: eligible views and contrasted arms must agree
     allowed = data.get("cohort", {}).get("allowed_views")
     if exposure == "view" and allowed is not None and levels:
         if {str(v).strip().upper() for v in allowed} != {str(v).strip().upper() for v in levels}:

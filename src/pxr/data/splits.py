@@ -1,3 +1,5 @@
+"""Patient-level folds, split fingerprints and out-of-fold assembly."""
+
 from __future__ import annotations
 
 import hashlib
@@ -221,7 +223,7 @@ def assign_folds(
     for _, block in out.groupby(stratify_by, observed=True, dropna=False):
         block = block.sort_values("patient_id")
         order = rng.permutation(len(block))
-        offset = int(rng.integers(n_folds))   # Prevent remainder skew; see Notes.
+        offset = int(rng.integers(n_folds))   # Preventing remainder skew; see Notes
         folds.loc[block.index[order]] = (np.arange(len(block)) + offset) % n_folds
 
     out["fold"] = folds.astype(int)
@@ -320,14 +322,14 @@ def plan_validation_allocation(
                 plan.loc[idx, "n_val"] += 1
                 shortfall -= 1
                 placed += 1
-        if placed == 0:  
+        if placed == 0:
             raise SplitError(
                 f"could not allocate {shortfall:,} further validation patients; "
                 "eligible strata are exhausted"
             )
 
     allocated = int(plan["n_val"].sum())
-    if allocated != target:  
+    if allocated != target:
         raise SplitError(f"allocated {allocated:,} validation patients, expected {target:,}")
 
     plan["skipped"] = ~plan["eligible"]
@@ -381,7 +383,7 @@ def fold_membership(
     role[is_test] = "test"
 
     development = cohort.loc[~is_test]
-    if development.empty:  
+    if development.empty:
         raise SplitError(f"fold {fold} leaves no development data")
 
     if val_stratify_by is None:
@@ -391,7 +393,7 @@ def fold_membership(
         development, stratify_by=val_stratify_by, val_fraction=val_fraction,
         min_stratum_size=min_val_stratum,
     )
-   
+
     allocation = dict(zip(plan["stratum"], plan["n_val"], strict=True))
 
     rng = np.random.default_rng(seed + fold)
@@ -406,7 +408,7 @@ def fold_membership(
         n_val = int(allocation.get(key, 0))
         if n_val == 0:
             continue
-        
+
         block = block.sort_values("patient_id")
         chosen = rng.permutation(len(block))[:n_val]
         role[block.index[chosen]] = "val"
@@ -640,7 +642,7 @@ def assemble_out_of_fold(
             "the fairness analysis would silently exclude them"
         )
 
-    # Verify each prediction comes from the fold that held that patient out.
+    # Verifying each prediction comes from the fold that held that patient out
     assigned = cohort.set_index(id_col)["fold"]
     mismatched = pooled[pooled[id_col].map(assigned) != pooled["fold"]]
     if len(mismatched):

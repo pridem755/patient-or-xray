@@ -1,1 +1,1 @@
-"""pxr.data — see module docstrings; implementations added incrementally."""
+"""pxr.data — cohort construction, contracts, image cache and splits."""

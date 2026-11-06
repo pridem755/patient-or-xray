@@ -1,1 +1,1 @@
-"""pxr.model — see module docstrings; implementations added incrementally."""
+"""pxr.model — model training and checkpoint provenance."""

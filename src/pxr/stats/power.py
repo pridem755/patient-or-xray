@@ -1,3 +1,5 @@
+"""AP-PA power gate and analysis-tier assignment."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -86,9 +88,7 @@ class CellPower:
     powered: bool
 
 
-# --------------------------------------------------------------------------- #
-# Core power calculations
-# --------------------------------------------------------------------------- #
+# --- Core power calculations ---
 
 
 def add_age_group(
@@ -286,9 +286,7 @@ def minimum_detectable_effect(
     return max(up, down)
 
 
-# --------------------------------------------------------------------------- #
-# Cell enumeration and evaluation
-# --------------------------------------------------------------------------- #
+# --- Cell enumeration and evaluation ---
 
 
 def cell_positive_counts(
@@ -342,7 +340,7 @@ def cell_positive_counts(
             "n_a": len(arm_a),
             "n_b": len(arm_b),
         }
-       
+
         for column in adjust_for:
             if column not in positives.columns:
                 continue
@@ -400,9 +398,7 @@ def evaluate_cells(
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Coarsening ladder and tier assignment
-# --------------------------------------------------------------------------- #
+# --- Coarsening ladder and tier assignment ---
 
 
 def apply_coarsening_ladder(

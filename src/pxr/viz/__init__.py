@@ -1,1 +1,1 @@
-"""pxr.viz — see module docstrings; implementations added incrementally."""
+"""pxr.viz — reserved for figure helpers; currently empty."""
