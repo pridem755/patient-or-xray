@@ -305,19 +305,21 @@ def load_cache(
     if not index_path.exists() or not manifest_path.exists():
         raise CacheError(
             f"{directory} is not a complete cache (index and manifest required); "
-            "build it first"
+            "restore the missing files, since building one needs the raw archive"
         )
 
     manifest = json.loads(manifest_path.read_text())
     if manifest.get("cache_version") != CACHE_VERSION:
         raise CacheError(
             f"cache version {manifest.get('cache_version')} does not match "
-            f"{CACHE_VERSION}; rebuild the cache"
+            f"{CACHE_VERSION}; this code cannot read it, and rebuilding needs the raw archive"
         )
     if config_hash is not None and manifest.get("config_hash") not in (None, config_hash):
         raise CacheError(
             f"cache was built under config {manifest.get('config_hash')} but "
-            f"{config_hash} is in use; rebuild the cache"
+            f"{config_hash} is in use. If the cohort is unchanged, set "
+            "posthoc.source_hashes.cohort to the cache's value; the cohort fingerprint "
+            "is still checked. Rebuilding needs the raw archive"
         )
     if cohort_ids is not None:
         expected = cohort_fingerprint(cohort_ids)
@@ -325,7 +327,7 @@ def load_cache(
             raise CacheError(
                 "cache was built for a different cohort "
                 f"(fingerprint {manifest.get('cohort_fingerprint')}, expected {expected}); "
-                "rebuild the cache"
+                "use the cohort it was built for, since rebuilding needs the raw archive"
             )
 
     return CacheIndex(frame=pd.read_parquet(index_path), directory=directory,

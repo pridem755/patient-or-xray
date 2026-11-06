@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from pxr.config import load_config
+from pxr.data.cache import CacheError
 
 pytest.importorskip("torch", reason="notebook 06 imports the training module")
 pytest.importorskip("PIL", reason="notebook 05 decodes images")
@@ -205,3 +206,117 @@ def test_a_missing_manifest_says_where_to_look(tmp_path):
     (tmp_path / "drive").mkdir()
     with pytest.raises(FileNotFoundError, match="Data access"):
         execute(NB02, tmp_path)
+
+
+def cache_files(root: Path) -> dict[str, bytes]:
+    folder = config(root).drive_path("image_cache")
+    return {f.relative_to(folder).as_posix(): f.read_bytes()
+            for f in folder.rglob("*") if f.is_file()}
+
+
+class TestExistingShardsWithoutTheArchive:
+    @pytest.fixture
+    def copy(self, tmp_path, tree):
+        root = tmp_path / "copy"
+        shutil.copytree(tree, root)
+        write_config(root)
+        return root
+
+    @staticmethod
+    def without_archive(root):
+        shutil.rmtree(config(root).drive_path("raw_zips"))
+        return root
+
+    @staticmethod
+    def cache_dir(root):
+        cfg = config(root)
+        return cfg.drive_path("image_cache") / cfg.site_names[0]
+
+    def edit_manifest(self, root, **changes):
+        path = self.cache_dir(root) / "manifest.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+    def test_notebook_05_reuses_them_and_leaves_them_byte_identical(self, copy):
+        self.without_archive(copy)
+        before = cache_files(copy)
+        namespace = execute(NB05, copy)
+        assert len(namespace["indices"][config(copy).site_names[0]]) == N
+        assert cache_files(copy) == before
+
+    def test_notebook_06_reaches_its_training_guard(self, copy):
+        self.without_archive(copy)
+        with pytest.raises(RuntimeError, match="no checkpoint at"):
+            execute(NB06, copy)
+
+    def test_neither_cache_nor_archive_names_both(self, copy):
+        self.without_archive(copy)
+        shutil.rmtree(self.cache_dir(copy))
+        with pytest.raises(FileNotFoundError, match="no usable processed cache.*no raw archive"):
+            execute(NB05, copy)
+
+    def test_a_rejected_cache_survives_even_with_the_archive_present(self, copy):
+        self.edit_manifest(copy, cohort_fingerprint="0" * 16)
+        before = cache_files(copy)
+        with pytest.raises(CacheError, match="left untouched.*different cohort"):
+            execute(NB05, copy)
+        assert cache_files(copy) == before
+
+    def test_shards_without_a_manifest_are_not_overwritten(self, copy):
+        (self.cache_dir(copy) / "manifest.json").unlink()
+        before = cache_files(copy)
+        with pytest.raises(CacheError, match="left untouched.*not a complete cache"):
+            execute(NB05, copy)
+        assert cache_files(copy) == before
+
+    def test_rebuilding_needs_an_explicit_choice(self, copy):
+        self.edit_manifest(copy, cohort_fingerprint="0" * 16)
+        execute(NB05, copy, replace={"ALLOW_CACHE_REBUILD = False": "ALLOW_CACHE_REBUILD = True"})
+        assert json.loads((self.cache_dir(copy) / "manifest.json").read_text())[
+            "cohort_fingerprint"] != "0" * 16
+
+    def test_a_moved_cohort_hash_is_refused_until_pinned(self, copy):
+        self.without_archive(copy)
+        self.edit_manifest(copy, config_hash="a1b2c3d4e5f6")
+        with pytest.raises(CacheError, match="posthoc.source_hashes.cohort"):
+            execute(NB05, copy)
+
+        path = copy / "config" / "study_config.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data["posthoc"]["source_hashes"]["cohort"] = "a1b2c3d4e5f6"
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        assert execute(NB05, copy)["indices"]
+
+    def test_a_pin_does_not_excuse_a_different_cohort(self, copy):
+        self.without_archive(copy)
+        self.edit_manifest(copy, config_hash="a1b2c3d4e5f6", cohort_fingerprint="0" * 16)
+        path = copy / "config" / "study_config.yaml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data["posthoc"]["source_hashes"]["cohort"] = "a1b2c3d4e5f6"
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        with pytest.raises(CacheError, match="different cohort"):
+            execute(NB05, copy)
+
+    def test_one_changed_image_is_found(self, copy):
+        self.without_archive(copy)
+        shard = self.cache_dir(copy) / "shard_0000.npy"
+        pixels = np.load(shard)
+        pixels[N // 2, 0, 0] += 1
+        np.save(shard, pixels)
+        with pytest.raises(AssertionError, match="cache verification failed"):
+            execute(NB05, copy)
+
+    def test_a_different_image_size_is_refused(self, copy):
+        self.without_archive(copy)
+        self.edit_manifest(copy, image_size=SIZE * 2)
+        with pytest.raises(CacheError, match="image_size"):
+            execute(NB05, copy)
+
+    def test_moved_folds_are_refused(self, copy):
+        self.without_archive(copy)
+        cfg = config(copy)
+        path = cfg.drive_path("splits") / f"folds_{cfg.split_hash}.parquet"
+        folds = pd.read_parquet(path)
+        folds.loc[folds.index[0], "fold"] = (folds["fold"].iloc[0] + 1) % cfg.n_folds
+        folds.to_parquet(path, index=False)
+        with pytest.raises(RuntimeError, match="notebook 04"):
+            execute(NB05, copy)

@@ -62,9 +62,12 @@ Place the following under the artifact root, which is `paths.drive_root`:
 | `data/metadata/mimic-cxr/mimic-cxr-2.0.0-chexpert.csv` | Study labels, decompressed | MIMIC-CXR-JPG |
 | `data/metadata/mimic-cxr/patients.csv` | Age and sex, decompressed | MIMIC-IV |
 | `data/manifests/mimic-cxr_manifest.txt` | One held image name per line | Prepared upstream |
-| `data/raw_zips/mimic_images.zip` | 8-bit single-channel 224x224 images, one per patient | Prepared upstream |
+| `data/raw_zips/mimic_images.zip` | 8-bit single-channel 224x224 images, one per patient. Needed only to build a missing image cache | Prepared upstream |
+| `data/image_cache/mimic-cxr/` | `shard_*.npy`, `index.parquet` and `manifest.json` | Written by notebook 05 |
 
 **Known gap.** This repository does not contain the step that selects one image per patient, resizes it and writes the archive and manifest. Notebook 02 refuses a patient with more than one retained image, and notebook 05 refuses any other image size, so a researcher starting from PhysioNet must reproduce that step before notebook 02 will run. The rule that chose each patient's image is not recorded here, so a rebuilt cohort may differ from the study's.
+
+**Running from an existing cache.** Notebooks 05, 06, 08 and 11 run from the image cache alone, so the archive can be absent. Notebook 05 checks the cache against the cohort, folds and preprocessing settings, re-hashes every image and never replaces it unless `ALLOW_CACHE_REBUILD = True`. Only a different cohort or image size needs the original images.
 
 ### Configuring paths
 
@@ -143,6 +146,10 @@ With access to them, and without retraining:
 | `no checkout at ...` | The clone failed, or the kernel started elsewhere | Check repository access, or set `PXR_REPO` |
 | `checkpoint(s) absent` or `no checkpoint at` | Wrong artifact root, or models were never trained | Check `paths.drive_root`; set `ALLOW_TRAINING = True` only to train |
 | `no image manifest at ...` | Source data is not in place, or the artifact root is wrong | See Data access, including the known gap |
+| `no usable processed cache at ...` | Both the image cache and the raw archive are missing | Restore `data/image_cache/`, or check the artifact root |
+| `existing cache left untouched` | The cache failed a check and was not rebuilt | Read the reason that follows. Keep the cache unless you hold the raw archive |
+| `cache was built under config` | The cohort hash moved since the cache was built | If the cohort is unchanged, set `posthoc.source_hashes.cohort` to the cache's value; the cohort fingerprint is still checked |
+| `cache was built for a different cohort` | The image list differs from the cache | Use the original cohort. A changed cohort needs the original images |
 | `FileNotFoundError` naming a stamped file | The file was written under different hashes | Set `posthoc.source_hashes`, or regenerate from the named notebook |
 | `trained under fold mapping` or `folds match but` | The partition changed since training | Restore the partition, or retrain that fold. Do not restamp |
 | `trained on cohort ...` | The cohort stamp moved | Run `scripts/restamp_checkpoints.py --dry-run` |
@@ -589,7 +596,7 @@ The repository includes a substantial automated regression suite covering both c
 At the latest QA checkpoint:
 
 ```text
-910 passed
+921 passed
 5 skipped
 ruff clean
 ```
