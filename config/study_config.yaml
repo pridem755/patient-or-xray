@@ -264,4 +264,4 @@ posthoc:
     model: null
     analysis: null
   # The five diseases as named in the manuscript, for the Holm family check only.
-  manuscript_primary_labels: null
+  manuscript_primary_labels: [Atelectasis, Cardiomegaly, Edema, Pleural Effusion, Pneumonia]

@@ -198,3 +198,10 @@ def test_notebooks_refuse_an_unmounted_root(tmp_path):
     write_config(tmp_path)
     with pytest.raises(ConfigError, match="does not exist"):
         execute(NB02, tmp_path)
+
+
+def test_a_missing_manifest_says_where_to_look(tmp_path):
+    write_config(tmp_path)
+    (tmp_path / "drive").mkdir()
+    with pytest.raises(FileNotFoundError, match="Data access"):
+        execute(NB02, tmp_path)

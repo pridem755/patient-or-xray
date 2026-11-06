@@ -365,3 +365,26 @@ class TestRestampKeepsTheTrueOriginal:
         path.write_text("restamped", encoding="utf-8")
         restamp.keep_original(path, backup)
         assert backup.read_text(encoding="utf-8") == "original"
+
+
+class TestRunEnvironment:
+    def test_records_python_packages_and_settings(self):
+        from pxr.provenance import run_environment
+
+        frame = run_environment(bootstrap_seed=42).set_index("item")["value"]
+        assert frame["bootstrap_seed"] == "42"
+        assert frame["python"].count(".") == 2
+        assert frame["numpy"] == np.__version__
+
+    def test_an_absent_package_is_stated(self):
+        from pxr.provenance import run_environment
+
+        frame = run_environment(packages=("no-such-package",)).set_index("item")["value"]
+        assert frame["no-such-package"] == "not installed"
+
+
+def test_the_manuscript_family_uses_analysis_labels():
+    cfg = load_config(REAL_CONFIG)
+    family = cfg.posthoc["manuscript_primary_labels"]
+    assert len(family) == 5
+    assert set(family) <= set(cfg.analysis_labels)

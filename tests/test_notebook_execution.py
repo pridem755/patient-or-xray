@@ -477,3 +477,14 @@ class TestPinnedHashes:
         record = pd.read_csv(outputs(root, "posthoc") / "run_provenance.csv").set_index("scope")
         assert record.loc["analysis", "source_hash"] == pins["analysis"]
         assert record.loc["analysis", "computed_under_hash"] == cfg.analysis_hash
+
+
+class TestRunsRecordTheirEnvironment:
+    def test_results_carry_the_bootstrap_seed(self, tree):
+        assert set(table(tree, "acquisition_gaps")["bootstrap_seed"]) == {42}
+
+    def test_versions_are_saved_beside_the_results(self, tree):
+        saved = list(outputs(tree, "posthoc").glob("run_environment_*.csv"))
+        assert len(saved) == 1
+        items = set(pd.read_csv(saved[0])["item"])
+        assert {"python", "numpy", "pandas", "bootstrap_seed", "bootstrap_replicates"} <= items

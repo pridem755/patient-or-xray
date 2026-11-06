@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 train = ["torch>=2.3", "torchvision", "pillow"]
 dev = ["pytest", "ruff", "pillow", "pre-commit"]
+notebooks = ["jupyter", "ipykernel"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

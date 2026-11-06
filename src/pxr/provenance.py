@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import platform
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+from importlib import metadata
 from pathlib import Path
 
 import pandas as pd
@@ -20,11 +22,30 @@ __all__ = [
     "decision_flips",
     "require_tested",
     "compare_estimates",
+    "run_environment",
 ]
+
+RECORDED_PACKAGES: tuple[str, ...] = (
+    "numpy", "pandas", "pyarrow", "scipy", "scikit-learn", "statsmodels", "torch", "torchvision",
+)
 
 
 class ProvenanceError(RuntimeError):
     """Raised when a step would endanger an original artifact."""
+
+
+def run_environment(
+    *, packages: Iterable[str] = RECORDED_PACKAGES, **settings: object
+) -> pd.DataFrame:
+    """Python, platform and package versions of this run, plus any named settings."""
+    record = {"python": platform.python_version(), "platform": platform.platform()}
+    for package in packages:
+        try:
+            record[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            record[package] = "not installed"
+    record.update({name: str(value) for name, value in settings.items()})
+    return pd.DataFrame({"item": list(record), "value": list(record.values())})
 
 
 def _sha256(path: Path, chunk: int = 1 << 20) -> str:

@@ -20,7 +20,7 @@ An earlier design carried a second independently trained inferential dataset and
 
 | Need | Detail |
 | ---- | ------ |
-| Python | 3.10 or newer |
+| Python | 3.10 or newer is declared; CI uses 3.11, and the last full local run used 3.14 |
 | Software tests | CPU only; no dataset, Drive account or GPU |
 | Notebooks 02-05 | The study data below; no GPU |
 | Notebooks 06 and 08 | The `train` extra; a GPU is strongly recommended |
@@ -42,9 +42,13 @@ The repository is private, so cloning needs an account with access. Each noteboo
 
 Run commands from the repository root: `config/study_config.yaml` is resolved relative to it.
 
+To run notebooks locally, also install `pip install -e ".[notebooks]"`, then start Jupyter so the kernel opens in `notebooks/`.
+
+On Windows, clone to a short path. torch installs deeply nested files, and `pip install` fails with `No such file or directory` if the path passes the 260-character limit and long paths are not enabled.
+
 ### Tested versions
 
-Dependencies are unpinned apart from `torch>=2.3`, which the training code requires. The test suite last passed locally on Python 3.14.0, numpy 2.5.2, pandas 3.0.5, scipy 1.18.0, scikit-learn 1.9.0, statsmodels 0.14.6, pyarrow 25.0.1 and torch 2.13.0 (CPU). Colab carries different versions, and a local pass does not prove a Colab pass. Record `pip freeze` beside any run you intend to report.
+Dependencies are unpinned apart from `torch>=2.3`, which the training code requires. The test suite last passed from a clean install on Python 3.14.0, numpy 2.5.4, pandas 3.1.1, scipy 1.18.1, scikit-learn 1.9.1, statsmodels 0.15.0, pyarrow 26.0.1 and torch 2.15.0; `requirements-tested.txt` lists the full set. Colab carries different versions, and a local pass does not prove a Colab pass. The versions behind the manuscript were not recorded. Notebook 09 now writes `run_environment_*.csv` beside its results, so later runs record their own.
 
 ### Data access
 
@@ -60,7 +64,7 @@ Place the following under the artifact root, which is `paths.drive_root`:
 | `data/manifests/mimic-cxr_manifest.txt` | One held image name per line | Prepared upstream |
 | `data/raw_zips/mimic_images.zip` | 8-bit single-channel 224x224 images, one per patient | Prepared upstream |
 
-**Known gap.** This repository does not contain the step that selects one image per patient, resizes it and writes the archive and manifest. Notebook 02 refuses a patient with more than one retained image, and notebook 05 refuses any other image size, so a researcher starting from PhysioNet must reproduce that step before notebook 02 will run.
+**Known gap.** This repository does not contain the step that selects one image per patient, resizes it and writes the archive and manifest. Notebook 02 refuses a patient with more than one retained image, and notebook 05 refuses any other image size, so a researcher starting from PhysioNet must reproduce that step before notebook 02 will run. The rule that chose each patient's image is not recorded here, so a rebuilt cohort may differ from the study's.
 
 ### Configuring paths
 
@@ -102,10 +106,34 @@ Run them in order from a fresh kernel. Notebook numbers 01, 07 and 10 are unused
 | `05_cache_images` | Pack the image cache | `data/image_cache/mimic-cxr/` |
 | `06_train` | Train and score held-out folds | `models/*.pt`, `outputs/scores/oof_*` |
 | `08_calibrate_and_threshold` | Fit calibration and thresholds | `outputs/scores/val_*`, `decisions_*`, `outputs/calibration/` |
-| `09_primary_analysis` | Primary AP-PA analysis | `outputs/posthoc/acquisition_gaps_*` and related tables |
+| `09_primary_analysis` | Primary AP-PA analysis | `outputs/posthoc/acquisition_gaps_*`, `run_environment_*` and related tables |
 | `11_posthoc_analyses` | Verify artifacts and run post hoc analyses | `outputs/posthoc/` |
 
 Hash-stamped names mean a table from an older configuration is never mistaken for a current one. Read `acquisition_gaps_*`, column `reading`, for the conclusion on each label; it applies the interpretation hierarchy described below.
+
+### Reproducing the manuscript
+
+The manuscript's numbers have not yet been checked against saved artifacts in this repository's current state; `docs/posthoc_report.md` records what has and has not been verified. Saved artifacts come from credentialed data and are not distributed with this repository, and no public route to them exists yet.
+
+With access to them, and without retraining:
+
+1. Read the hashes in the filenames under `outputs/scores/`, and set `posthoc.source_hashes` if they differ from the current ones.
+2. Run notebook 09, then notebook 11.
+3. Check `outputs/posthoc/numerical_comparison.csv` and `primary_decision_flips_*`. Any mismatch must be investigated.
+
+| Manuscript item | Source | Written by | Columns |
+| --------------- | ------ | ---------- | ------- |
+| Table 2 | `data/cohorts/flow_*`, `cohort_*` | 02 | Flow steps; `view`, `sex`, `age` |
+| Table 3 | `outputs/analysis/cell_power_*`, `label_tiers_*` | 03 | `n_a` (PA), `n_b` (AP), `mde`, `tier` |
+| Table 4 | `outputs/analysis/acquisition_coupling_*` | 03 | `odds_ratio`, `ci_low`, `ci_high`, `p_value` |
+| Tables 5, 6, 7 | `config/study_config.yaml` | Not generated | `model`, `analysis` |
+| Table 8 | `outputs/posthoc/acquisition_gaps_*` | 09 | `fnr_PA`, `fnr_AP`, `gap_raw`, `raw_ci_*`, `gap_standardised`, `magnitude_change`, `magnitude_ci_*` |
+| Holm p-values and verdicts | `acquisition_gaps_*` | 09 | `p_adjusted`, `verdict`, `within_margin`, `reading` |
+| Figure 2 | Displayed by notebook 09 cell 13 | 09 | Not saved to a file |
+| No Finding | `acquisition_gaps_*` | 09 | Row with `tier` of `exploratory` |
+| Macro-AUROC | Not traced | None | No exported output holds this figure |
+
+`raw_ci_*` is a Wald interval from `two_proportion_test`. Bootstrap intervals use `splits.seed`, recorded as `bootstrap_seed`. Saved bootstrap intervals reproduce only from the same rows in the same order, so do not re-sort `decisions_*`.
 
 ### Troubleshooting
 
@@ -114,6 +142,7 @@ Hash-stamped names mean a table from an older configuration is never mistaken fo
 | `artifact root ... does not exist` | Drive not mounted, wrong Google account, or wrong path | Mount Drive, or set `PXR_DRIVE_ROOT` |
 | `no checkout at ...` | The clone failed, or the kernel started elsewhere | Check repository access, or set `PXR_REPO` |
 | `checkpoint(s) absent` or `no checkpoint at` | Wrong artifact root, or models were never trained | Check `paths.drive_root`; set `ALLOW_TRAINING = True` only to train |
+| `no image manifest at ...` | Source data is not in place, or the artifact root is wrong | See Data access, including the known gap |
 | `FileNotFoundError` naming a stamped file | The file was written under different hashes | Set `posthoc.source_hashes`, or regenerate from the named notebook |
 | `trained under fold mapping` or `folds match but` | The partition changed since training | Restore the partition, or retrain that fold. Do not restamp |
 | `trained on cohort ...` | The cohort stamp moved | Run `scripts/restamp_checkpoints.py --dry-run` |
@@ -480,8 +509,10 @@ patient-or-xray/
 │   ├── 09_primary_analysis.ipynb
 │   └── 11_posthoc_analyses.ipynb
 │
+├── docs/posthoc_report.md
 ├── prereg/analysis_plan.md
 ├── scripts/restamp_checkpoints.py
+├── requirements-tested.txt
 ├── tests/
 │
 └── README.md
@@ -558,7 +589,7 @@ The repository includes a substantial automated regression suite covering both c
 At the latest QA checkpoint:
 
 ```text
-904 passed
+910 passed
 5 skipped
 ruff clean
 ```
@@ -600,11 +631,9 @@ Configuration hashes, realized split fingerprints, checkpoint metadata, artifact
 
 ## Current Regeneration State
 
-Following the most recent QA and provenance refactor, the codebase has passed the current automated validation suite.
+The manuscript reports results from notebooks already run, with artifacts saved in the study's private Drive. Those artifacts have not yet been checked against the current code.
 
-Existing trained models do **not automatically require GPU retraining**. The restored model tests establish that the checkpoint-provenance enforcement machinery behaves correctly, while the training notebook performs the final runtime check against the actual persisted checkpoint files.
-
-If those real checkpoints fail their provenance assertions, they must not be reused.
+Existing trained models do **not automatically require GPU retraining**. Notebooks 09 and 11 test the real checkpoints at runtime. If a checkpoint fails its provenance assertions, it must not be reused.
 
 Following changes to downstream analysis configuration, stale artifacts should be regenerated according to their dependency boundary rather than indiscriminately retraining the entire pipeline.
 
@@ -662,11 +691,9 @@ FNR is also threshold-dependent, making calibration and operating-point selectio
 
 ## Project Status
 
-The repository is currently in the **analysis regeneration and final validation stage**.
+A manuscript draft exists. The code runs end to end on synthetic data, and notebooks 02 to 05 have run in a Jupyter kernel from a clean install. The new analyses in notebooks 09 and 11 have not yet run on study data.
 
-The major methodological refactor from a demographic-primary design to an acquisition-primary design was completed before interpreting results under the new estimand. The codebase has subsequently undergone dedicated QA focused on patient partition stability, checkpoint provenance, OOF integrity, demographic standardization, hierarchical interpretation, configuration consistency, statistical inference, and test coverage.
-
-The remaining objective is to regenerate the required downstream artifacts under the frozen and validated pipeline, verify real checkpoint provenance at runtime, and produce the final MIMIC-CXR analysis.
+`docs/posthoc_report.md` lists what remains, including where the draft and the code disagree. The largest gap for outside researchers is the missing image retrieval step.
 
 ---
 
