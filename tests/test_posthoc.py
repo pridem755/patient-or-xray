@@ -562,7 +562,7 @@ class TestNotebooks:
                      for path in sorted((REPO / "notebooks").glob("*.ipynb"))}
         assert not any(offenders.values()), offenders
 
-    def test_the_guard_catches_the_notebook_08_defect(self):
+    def test_the_guard_catches_the_notebook_06_defect(self):
         tree = ast.parse("ROOT = Path('r')\nCALIB = ROOT / 'x'\n"
                          "CALIB = cfg.analysis['calibration']\n")
         assert _rebound_paths(tree) == ["CALIB"]
@@ -572,30 +572,30 @@ class TestNotebooks:
                          "CALIB = cfg.analysis['calibration']\n")
         assert _rebound_paths(tree) == ["CALIB"]
 
-    def test_the_guard_catches_the_defect_in_notebook_08_itself(self):
-        path = REPO / "notebooks" / "08_calibrate_and_threshold.ipynb"
+    def test_the_guard_catches_the_defect_in_notebook_06_itself(self):
+        path = REPO / "notebooks" / "06_calibrate_and_threshold.ipynb"
         source = ast.unparse(_module(path))
         assert "CAL_CFG = cfg.analysis['calibration']" in source
         assert "CALIB" in _rebound_paths(ast.parse(source.replace("CAL_CFG", "CALIB")))
 
-    def test_notebook_09_exports_the_standardised_interval(self):
-        source = "\n".join(_code(REPO / "notebooks" / "09_primary_analysis.ipynb"))
+    def test_notebook_07_exports_the_standardised_interval(self):
+        source = "\n".join(_code(REPO / "notebooks" / "07_primary_analysis.ipynb"))
         assert "'std_ci_low', 'std_ci_high'" in source
         assert "'within_margin'" in source
 
     def test_posthoc_notebooks_write_outside_the_original_directories(self):
-        source = "\n".join(_code(REPO / "notebooks" / "09_primary_analysis.ipynb"))
+        source = "\n".join(_code(REPO / "notebooks" / "07_primary_analysis.ipynb"))
         assert "out.to_csv(POSTHOC / name" in source
         assert "ANALYSIS / name" not in source
-        posthoc = "\n".join(_code(REPO / "notebooks" / "11_posthoc_analyses.ipynb"))
-        for call in ast.walk(_module(REPO / "notebooks" / "11_posthoc_analyses.ipynb")):
+        posthoc = "\n".join(_code(REPO / "notebooks" / "08_posthoc_analyses.ipynb"))
+        for call in ast.walk(_module(REPO / "notebooks" / "08_posthoc_analyses.ipynb")):
             if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                     and call.func.attr in ("to_csv", "to_parquet")):
                 assert ast.unparse(call.args[0]).startswith("POSTHOC"), ast.unparse(call)
         assert "post hoc" in posthoc
 
-    def test_notebook_08_refuses_to_replace_saved_outputs(self):
-        source = "\n".join(_code(REPO / "notebooks" / "08_calibrate_and_threshold.ipynb"))
+    def test_notebook_06_refuses_to_replace_saved_outputs(self):
+        source = "\n".join(_code(REPO / "notebooks" / "06_calibrate_and_threshold.ipynb"))
         assert "clear_partial_run(" in source
         assert "require_disjoint(" in source
         assert ".unlink(" not in source

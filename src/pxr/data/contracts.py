@@ -759,7 +759,7 @@ def inferential_cell_table(
     """The audit/power table: one row per site x label x view x demographic cell.
 
     This is the table that determines whether a fairness comparison is estimable;
-    it feeds the power gate in notebook 03 and the Methods tier table.
+    it feeds the power gate in notebook 02 and the Methods tier table.
     """
     strat_cols = [c for c in (*strata, age_bin_col) if c in df.columns]
     site = df["site"].iloc[0] if "site" in df.columns and len(df) else None

@@ -34,8 +34,8 @@ If any of those differ the checkpoint is left untouched and reported. Nothing he
 overwrites a fingerprint; a fingerprint mismatch is a real invalidation and must be
 answered by retraining, not by re-stamping.
 
-Run it after notebooks 02 and 04 have regenerated the cohort and folds under the new
-hashes, and before notebook 06.
+Run it after notebooks 01 and 03 have regenerated the cohort and folds under the new
+hashes, and before notebook 05.
 
     python scripts/restamp_checkpoints.py --dry-run
     python scripts/restamp_checkpoints.py --apply
@@ -82,7 +82,7 @@ def main() -> int:
 
     cohort_path = cohorts / cfg.artifact_name("cohort", site=SITE)
     folds_path = splits / f"folds_{cfg.split_hash}.parquet"
-    for path, notebook in ((cohort_path, "02"), (folds_path, "04")):
+    for path, notebook in ((cohort_path, "01"), (folds_path, "03")):
         if not path.exists():
             return fail(f"{path.name} not found. The scope reduction moved the config "
                         f"hashes, so run notebook {notebook} first to regenerate it "
@@ -93,7 +93,7 @@ def main() -> int:
     cohort = cohort.merge(folds[folds.site == SITE][["patient_id", "fold"]],
                           on="patient_id", how="left")
     if cohort["fold"].isna().any():
-        return fail("some patients have no fold; re-run notebook 04 first")
+        return fail("some patients have no fold; re-run notebook 03 first")
 
     expected_split = split_fingerprint(cohort, site=SITE)
     print(f"cohort rebuilt under {cfg.cohort_hash}; split fingerprint {expected_split}")
@@ -180,7 +180,7 @@ def migrate_history(models: Path, site: str, fold: int, cohort_hash: str,
     """Stamp an existing history with the provenance the checkpoint just proved.
 
     Histories written before stamping existed carry no provenance columns, so
-    notebook 06 refuses to plot them. Retraining purely to obtain a stamped history
+    notebook 05 refuses to plot them. Retraining purely to obtain a stamped history
     would be absurd; the fingerprints were verified above, so the same values that
     certify the checkpoint certify its history.
     """

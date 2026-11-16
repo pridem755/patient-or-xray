@@ -413,7 +413,7 @@ def require_tested(gaps: pd.DataFrame, labels: Iterable[str]) -> None:
     untested = sorted(set(labels) - tested)
     if untested:
         raise ProvenanceError(
-            f"no p-value for {untested}. Notebook 09 tests only the primary and exploratory "
+            f"no p-value for {untested}. Notebook 07 tests only the primary and exploratory "
             "tiers, so this family cannot be corrected as named; resolve it first."
         )
 

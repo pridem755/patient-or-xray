@@ -609,7 +609,7 @@ def load_config(path: str | Path = "config/study_config.yaml") -> Config:
 def freeze_config(cfg: Config, frozen_dir: str | Path = "config/frozen") -> Path:
     """Write a timestamped, hash-stamped copy of the config.
 
-    Called by notebook 04 immediately before the ``v1.0-prereg`` tag, so the exact
+    Called by notebook 03 immediately before the ``v1.0-prereg`` tag, so the exact
     configuration under which the study was pre-specified is recoverable.
 
     Returns

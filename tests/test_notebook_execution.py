@@ -1,4 +1,4 @@
-"""Run the real cells of notebooks 08, 09 and 11 on a small synthetic artifact tree.
+"""Run the real cells of notebooks 06, 07 and 08 on a small synthetic artifact tree.
 
 Checkpoint loading, inference and the image cache are stubbed; the inference stub returns
 what each fold's model really scored. Every number here is synthetic.
@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 import yaml
 
-pytest.importorskip("torch", reason="notebooks 08 and 09 import the training module")
+pytest.importorskip("torch", reason="notebooks 06 and 07 import the training module")
 
 from pxr.config import load_config  # noqa: E402
 from pxr.data.splits import (  # noqa: E402
@@ -31,9 +31,9 @@ from pxr.stats.calibration import (  # noqa: E402
 )
 
 REPO = Path(__file__).resolve().parent.parent
-NB08 = "08_calibrate_and_threshold"
-NB09 = "09_primary_analysis"
-NB11 = "11_posthoc_analyses"
+NB06 = "06_calibrate_and_threshold"
+NB07 = "07_primary_analysis"
+NB08 = "08_posthoc_analyses"
 N = 4000
 MODEL_SCORES = "model_scores.parquet"
 # Base prevalence, AP penalty on the logit, and tier. Consolidation has no AP effect.
@@ -177,9 +177,9 @@ def tree(tmp_path_factory) -> Path:
     matplotlib.use("Agg")
     root = tmp_path_factory.mktemp("drive_tree")
     build_tree(root)
+    execute(NB06, root)
+    execute(NB07, root)
     execute(NB08, root)
-    execute(NB09, root)
-    execute(NB11, root)
     return root
 
 
@@ -251,7 +251,7 @@ class TestSensitivityTableObeysTheHierarchy:
 
     def test_labels_outside_the_family_are_not_read(self, tmp_path, tree):
         root = clone(tree, tmp_path, manuscript_primary_labels=["Pneumonia"])
-        execute(NB11, root)
+        execute(NB08, root)
         rows = table(root, "threshold_sensitivity")
         assert set(rows[rows.label == "Pneumonia"].reading) == {"outside the primary family"}
 
@@ -263,7 +263,7 @@ class TestPlantedFailuresAreRefused:
         path = outputs(root, "scores") / f"val_{cfg.training_sites[0]}_{cfg.model_hash}.parquet"
         pd.read_parquet(path).assign(split_fingerprint="STALE").to_parquet(path, index=False)
         with pytest.raises(ProvenanceError, match="validation scores carry split"):
-            execute(NB11, root)
+            execute(NB08, root)
 
     def test_out_of_fold_scores_from_another_partition(self, tmp_path, tree):
         root = clone(tree, tmp_path)
@@ -273,7 +273,7 @@ class TestPlantedFailuresAreRefused:
         frame["fold"] = (frame["fold"] + 1) % cfg.n_folds
         frame.to_parquet(path, index=False)
         with pytest.raises(ProvenanceError, match="carry a fold"):
-            execute(NB11, root)
+            execute(NB08, root)
 
     def test_a_saved_decision_the_rebuild_cannot_reproduce(self, tmp_path, tree):
         root = clone(tree, tmp_path)
@@ -285,7 +285,7 @@ class TestPlantedFailuresAreRefused:
             1 - frame.loc[frame.index[:20], "Pneumonia_predicted"])
         frame.to_parquet(path, index=False)
         with pytest.raises(ProvenanceError, match="does not reproduce"):
-            execute(NB11, root)
+            execute(NB08, root)
         flips = table(root, "primary_decision_flips", "model").set_index("label")
         assert flips.loc["Pneumonia", "flips"] == 20
 
@@ -293,25 +293,25 @@ class TestPlantedFailuresAreRefused:
         root = clone(tree, tmp_path, manuscript_primary_labels=[
             "Atelectasis", "Cardiomegaly", "Consolidation", "Edema", "Pneumothorax"])
         with pytest.raises(ProvenanceError, match="no p-value for .*Pneumothorax"):
-            execute(NB11, root)
+            execute(NB08, root)
 
 
 class TestHeldOutRowsAreOnePerPatient:
-    def test_notebook_09_refuses_duplicated_positives(self, tmp_path, tree):
+    def test_notebook_07_refuses_duplicated_positives(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(decisions_file(root), lambda d: pd.concat(
             [d, d[d["Edema_true"] == 1]], ignore_index=True))
         with pytest.raises(ProvenanceError, match="more than once"):
-            execute(NB09, root)
+            execute(NB07, root)
 
-    def test_notebook_09_refuses_removed_patients(self, tmp_path, tree):
+    def test_notebook_07_refuses_removed_patients(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(decisions_file(root), lambda d: d[~(
             (d["Edema_true"] == 1) & (d["view"] == "PA") & (d["Edema_predicted"] == 0))])
         with pytest.raises(ProvenanceError, match="do not cover"):
-            execute(NB09, root)
+            execute(NB07, root)
 
-    def test_notebook_09_refuses_validation_rows_as_held_out(self, tmp_path, tree):
+    def test_notebook_07_refuses_validation_rows_as_held_out(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         cfg = config(root)
         labels = cfg.analysis_labels
@@ -325,18 +325,18 @@ class TestHeldOutRowsAreOnePerPatient:
                    for fold, block in val.groupby("fold")], ignore_index=True).to_parquet(
             decisions_file(root), index=False)
         with pytest.raises(ProvenanceError, match="more than once"):
-            execute(NB09, root)
+            execute(NB07, root)
 
-    def test_notebook_09_refuses_rotated_folds(self, tmp_path, tree):
+    def test_notebook_07_refuses_rotated_folds(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(decisions_file(root), rotate_fold)
         with pytest.raises(ProvenanceError, match="carry a fold"):
-            execute(NB09, root)
+            execute(NB07, root)
 
-    def test_notebooks_08_and_11_refuse_duplicated_scores(self, tmp_path, tree):
+    def test_notebooks_06_and_08_refuse_duplicated_scores(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(score_file(root, "oof"), lambda d: pd.concat([d, d.iloc[:50]], ignore_index=True))
-        for name in (NB08, NB11):
+        for name in (NB06, NB08):
             with pytest.raises(ProvenanceError, match="more than once"):
                 execute(name, root)
 
@@ -352,7 +352,7 @@ class TestScoresAreTiedToTheCheckpoints:
         root = clone(tree, tmp_path)
         rewrite(score_file(root, "oof"), permute_ids)
         with pytest.raises(ProvenanceError, match="do not match the checkpoints"):
-            execute(NB11, root)
+            execute(NB08, root)
         checks = table(root, "rescore_check", "model")
         assert checks[checks.scores == "oof"].max_abs_difference.min() > 0.01
 
@@ -360,24 +360,24 @@ class TestScoresAreTiedToTheCheckpoints:
         root = clone(tree, tmp_path)
         rewrite(score_file(root, "val"), lambda d: d.assign(Edema=d["Edema"] ** 1.5))
         with pytest.raises(ProvenanceError, match="do not match the checkpoints"):
-            execute(NB11, root)
+            execute(NB08, root)
 
     def test_a_shift_inside_the_tolerance_falls_to_the_decision_check(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(score_file(root, "val"), lambda d: d.assign(
             Edema=(d["Edema"] + 0.001).clip(upper=1)))
         with pytest.raises(ProvenanceError, match="does not reproduce"):
-            execute(NB11, root)
+            execute(NB08, root)
         assert 0 < table(root, "rescore_check", "model").max_abs_difference.max() <= 0.01
 
     def test_skipping_says_so(self, tmp_path, tree, capsys):
         root = clone(tree, tmp_path, rescore_patients_per_fold=0)
-        execute(NB11, root)
+        execute(NB08, root)
         assert "RESCORING SKIPPED" in capsys.readouterr().out
 
 
 class TestBadScoresNeverBecomeMisses:
-    def test_nan_scores_stop_notebook_08(self, tmp_path, tree):
+    def test_nan_scores_stop_notebook_06(self, tmp_path, tree):
         root = clone(tree, tmp_path)
 
         def blank(frame):
@@ -386,7 +386,7 @@ class TestBadScoresNeverBecomeMisses:
 
         rewrite(score_file(root, "oof"), blank)
         with pytest.raises(CalibrationError, match="not probabilities"):
-            execute(NB08, root)
+            execute(NB06, root)
 
 
 class TestValidationBelongsToItsModel:
@@ -405,13 +405,13 @@ class TestValidationBelongsToItsModel:
 
         rewrite(score_file(root, "val"), rotate)
         with pytest.raises(CalibrationError, match="both validation and held-out"):
-            execute(NB08, root)
+            execute(NB06, root)
 
     def test_a_relabelled_fold_is_not_reused(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(score_file(root, "val"), rotate_fold)
         with pytest.raises(AttributeError):  # inference is stubbed, so nothing refills it
-            execute(NB08, root)
+            execute(NB06, root)
         kept = list((outputs(root, "scores") / "quarantine").iterdir())
         assert len(kept) == 1 and kept[0].name.startswith("val_")
 
@@ -437,7 +437,7 @@ class TestNotebook08Reruns:
     def test_a_finished_run_is_reused_and_never_replaced(self, tmp_path, tree, replace):
         root = clone(tree, tmp_path)
         before = self.saved(root)
-        execute(NB08, root, replace=replace)
+        execute(NB06, root, replace=replace)
         assert self.saved(root) == before
         assert not (outputs(root, "scores") / "quarantine").exists()
 
@@ -448,7 +448,7 @@ class TestNotebook08Reruns:
             pd.read_csv(path).drop(columns=["view_fallback", "view_fallback_reason"]).to_csv(
                 path, index=False)
         before = self.saved(root)
-        execute(NB08, root)
+        execute(NB06, root)
         assert self.saved(root) == before
 
     @pytest.mark.parametrize("cut", ["csv", "parquet"])
@@ -457,7 +457,7 @@ class TestNotebook08Reruns:
         path = self.interrupted(root, cut)
         before = self.saved(root)
         with pytest.raises(ProvenanceError, match="damaged"):
-            execute(NB08, root)
+            execute(NB06, root)
         assert self.saved(root) == before and path.exists()
 
     @pytest.mark.parametrize("cut", ["csv", "parquet"])
@@ -465,12 +465,12 @@ class TestNotebook08Reruns:
         root = clone(tree, tmp_path)
         whole = {name: data for name, data in self.saved(root).items() if "_global_" in name}
         self.interrupted(root, cut)
-        execute(NB08, root, replace=self.RECOVER)
+        execute(NB06, root, replace=self.RECOVER)
         after = self.saved(root)
         assert {name: after[name] for name in whole} == whole
         kept = list((outputs(root, "scores") / "quarantine").iterdir())
         assert len(kept) == 2 and all("_view_" in path.name for path in kept)
-        execute(NB08, root)
+        execute(NB06, root)
 
     def interrupted(self, root, cut) -> Path:
         cfg = config(root)
@@ -488,7 +488,7 @@ class TestNotebook08Reruns:
         frame.assign(threshold=frame["threshold"] + 0.01).to_csv(path, index=False)
         before = self.saved(root)
         with pytest.raises(ProvenanceError, match="differ from this run"):
-            execute(NB08, root, replace=replace)
+            execute(NB06, root, replace=replace)
         assert self.saved(root) == before
         assert not (outputs(root, "scores") / "quarantine").exists()
 
@@ -502,19 +502,19 @@ class TestNotebook08Reruns:
 
         rewrite(decisions_file(root), flip)
         with pytest.raises(ProvenanceError, match="differ from this run"):
-            execute(NB08, root)
+            execute(NB06, root)
 
     def test_decisions_from_another_partition_are_found(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(decisions_file(root), lambda f: f.assign(split_fingerprint="STALE"))
         with pytest.raises(ProvenanceError, match="differ from this run"):
-            execute(NB08, root)
+            execute(NB06, root)
 
     def test_a_missing_patient_is_damage_not_a_clean_run(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         rewrite(decisions_file(root), lambda f: f.iloc[1:])
         with pytest.raises(ProvenanceError, match="damaged"):
-            execute(NB08, root)
+            execute(NB06, root)
 
     def orphaned(self, tmp_path, tree) -> Path:
         """The state the original crash left: one decisions file and nothing else."""
@@ -528,11 +528,11 @@ class TestNotebook08Reruns:
 
     def test_a_partial_run_stops_and_says_how_to_recover(self, tmp_path, tree):
         with pytest.raises(ProvenanceError, match="stopped while writing"):
-            execute(NB08, self.orphaned(tmp_path, tree))
+            execute(NB06, self.orphaned(tmp_path, tree))
 
     def test_recovery_keeps_the_orphan_and_finishes(self, tmp_path, tree):
         root = self.orphaned(tmp_path, tree)
-        execute(NB08, root, replace={"RECOVER_PARTIAL_RUN = False":
+        execute(NB06, root, replace={"RECOVER_PARTIAL_RUN = False":
                                      "RECOVER_PARTIAL_RUN = True"})
         assert len(list((outputs(root, "scores") / "quarantine").iterdir())) == 1
         assert len(list(outputs(root, "calibration").glob("calibration_*.csv"))) == 2
@@ -550,14 +550,14 @@ class TestNotebook08Reruns:
         root = self.outdated(tmp_path, tree)
         before = self.saved(root)
         with pytest.raises(ProvenanceError, match="OVERWRITE_DERIVED_OUTPUTS = True"):
-            execute(NB08, root)
+            execute(NB06, root)
         assert self.saved(root) == before
 
     def test_overwriting_replaces_the_arm_that_differs_and_keeps_the_old_one(
             self, tmp_path, tree):
         root = self.outdated(tmp_path, tree)
         before = self.saved(root)
-        execute(NB08, root, replace=self.OVERWRITE)
+        execute(NB06, root, replace=self.OVERWRITE)
         after = self.saved(root)
 
         changed = {name for name in after if after[name] != before[name]}
@@ -568,23 +568,23 @@ class TestNotebook08Reruns:
         log = pd.read_csv(archive / "replacement_log.csv")
         assert set(log["file"]) == {item for item in before if "_view_" in item}
         assert log["reason"].str.startswith("different").all()
-        execute(NB08, root)
+        execute(NB06, root)
 
     def test_overwriting_a_matching_run_changes_nothing(self, tmp_path, tree):
         root = clone(tree, tmp_path)
         before = self.saved(root)
-        execute(NB08, root, replace=self.OVERWRITE)
+        execute(NB06, root, replace=self.OVERWRITE)
         assert self.saved(root) == before
         assert not (outputs(root, "scores") / "replaced").exists()
 
     def test_overwriting_repairs_a_partial_run_and_archives_what_was_there(
             self, tmp_path, tree):
         root = self.orphaned(tmp_path, tree)
-        execute(NB08, root, replace=self.OVERWRITE)
+        execute(NB06, root, replace=self.OVERWRITE)
         assert len(self.saved(root)) == 4
         kept = list((outputs(root, "scores") / "replaced").glob("*/decisions_*"))
         assert len(kept) == 1
-        execute(NB08, root)
+        execute(NB06, root)
 
     def test_overwriting_touches_only_this_stage(self, tmp_path, tree):
         root = self.outdated(tmp_path, tree)
@@ -594,7 +594,7 @@ class TestNotebook08Reruns:
                 *scores.glob("oof_*"), *scores.glob("val_*")]
         before = {path: path.read_bytes() for path in kept if path.is_file()}
         assert len(before) > 3
-        execute(NB08, root, replace=self.OVERWRITE)
+        execute(NB06, root, replace=self.OVERWRITE)
         assert {path: path.read_bytes() for path in before} == before
 
     def test_overwriting_refuses_a_pin_later_notebooks_would_follow(self, tmp_path, tree):
@@ -605,7 +605,7 @@ class TestNotebook08Reruns:
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
         before = self.saved(root)
         with pytest.raises(ProvenanceError, match="source_hashes.model"):
-            execute(NB08, root, replace=self.OVERWRITE)
+            execute(NB06, root, replace=self.OVERWRITE)
         assert self.saved(root) == before
 
     def test_new_outputs_that_fail_their_checks_replace_nothing(self, tmp_path, tree):
@@ -615,7 +615,7 @@ class TestNotebook08Reruns:
         broken["stamped = {}\n"] = ("calibrations = {key: frame.iloc[1:] "
                                     "for key, frame in calibrations.items()}\nstamped = {}\n")
         with pytest.raises(ProvenanceError, match="new outputs failed"):
-            execute(NB08, root, replace=broken)
+            execute(NB06, root, replace=broken)
         assert self.saved(root) == before
 
     def test_unverifiable_validation_scores_are_moved_not_deleted(self, tmp_path, tree):
@@ -624,7 +624,7 @@ class TestNotebook08Reruns:
         path = outputs(root, "scores") / f"val_{cfg.training_sites[0]}_{cfg.model_hash}.parquet"
         pd.read_parquet(path).assign(split_fingerprint="STALE").to_parquet(path, index=False)
         with pytest.raises(AttributeError):  # inference is stubbed, so nothing refills it
-            execute(NB08, root)
+            execute(NB06, root)
         kept = list((outputs(root, "scores") / "quarantine").iterdir())
         assert len(kept) == 1 and kept[0].name.startswith("val_")
 
@@ -640,14 +640,14 @@ class TestPinnedHashes:
             for old, new in current.items():
                 if old in path.name:
                     path.rename(path.with_name(path.name.replace(old, new)))
-        execute(NB09, root)
+        execute(NB07, root)
         row = table(root, "acquisition_gaps").iloc[0]
         assert row["source_analysis_hash"] == pins["analysis"]
         assert row["analysis_hash"] == cfg.analysis_hash
         assert row["source_model_hash"] == pins["model"]
         assert row["model_hash"] == cfg.model_hash
 
-        execute(NB11, root)
+        execute(NB08, root)
         record = pd.read_csv(outputs(root, "posthoc") / "run_provenance.csv").set_index("scope")
         assert record.loc["analysis", "source_hash"] == pins["analysis"]
         assert record.loc["analysis", "computed_under_hash"] == cfg.analysis_hash

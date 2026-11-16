@@ -44,7 +44,7 @@ def scoped_names(tree: ast.AST) -> tuple[set[str], set[str]]:
 
 
 def test_every_pipeline_notebook_is_present():
-    assert [name[:2] for name in NAMES] == ["02", "03", "04", "05", "06", "08", "09", "11"]
+    assert [name[:2] for name in NAMES] == ["01", "02", "03", "04", "05", "06", "07", "08"]
 
 
 @pytest.mark.parametrize("path", NOTEBOOKS, ids=NAMES)
@@ -91,7 +91,7 @@ class TestEachNotebook:
 
 
 class TestExpensiveWorkIsOptIn:
-    notebook = next(path for path in NOTEBOOKS if path.name.startswith("06"))
+    notebook = next(path for path in NOTEBOOKS if path.stem == "05_train")
 
     def test_training_is_off_by_default(self):
         assert "\nALLOW_TRAINING = False\n" in "\n".join(code_cells(self.notebook))

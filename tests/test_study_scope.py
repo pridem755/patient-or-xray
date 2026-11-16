@@ -339,9 +339,9 @@ class TestTrainingHistoryCarriesItsProvenance:
         for column in HISTORY_PROVENANCE:
             assert f"{column}=" in source, f"train_fold does not stamp {column}"
 
-    def test_notebook_06_refuses_a_mismatched_history(self):
+    def test_notebook_05_refuses_a_mismatched_history(self):
         cells = json.loads(
-            (REPO / "notebooks" / "06_train.ipynb").read_text(encoding="utf-8"))["cells"]
+            (REPO / "notebooks" / "05_train.ipynb").read_text(encoding="utf-8"))["cells"]
         text = chr(10).join("".join(c["source"]) for c in cells)
         assert "history_provenance_differs" in text
         assert "refusing to plot a history" in text
@@ -353,7 +353,7 @@ class TestNotebooksCompile:
     ``ast.parse`` accepts a repeated keyword argument; only ``compile`` rejects it.
     A presence check on the argument name cannot tell one occurrence from two, which
     is how ``train_config=train_cfg, train_config=train_cfg`` reached three notebooks
-    and left the pipeline unrunnable from notebook 06 onward.
+    and left the pipeline unrunnable from notebook 05 onward.
     """
 
     @staticmethod

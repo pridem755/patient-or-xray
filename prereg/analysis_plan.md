@@ -1,7 +1,7 @@
 # Preregistered Analysis Plan — patient-or-xray
 
 **Status: DRAFT — not yet frozen.**
-This file is finalized in notebook 04 and git-tagged `v1.0-prereg`
+This file is finalized in notebook 03 and git-tagged `v1.0-prereg`
 *before* any test-set analysis. Sections to be completed:
 
 - Primary research question and the three pre-specified outcomes

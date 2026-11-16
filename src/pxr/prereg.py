@@ -48,7 +48,7 @@ def render_analysis_plan(
     tiers
         Output of :func:`pxr.stats.power.assign_tiers`.
     coupling
-        The acquisition-coupling model output from notebook 03.
+        The acquisition-coupling model output from notebook 02.
     cohort_summary
         Per-site cohort sizes and composition.
     sensitivity
@@ -84,7 +84,7 @@ def render_analysis_plan(
         raise PreregError(
             "the tier-sensitivity table is missing, so the analysis plan cannot be "
             "rendered complete. Section 4.4 is part of the frozen design: run "
-            "notebook 03 to produce tier_sensitivity_<analysis_hash>.csv, or pass "
+            "notebook 02 to produce tier_sensitivity_<analysis_hash>.csv, or pass "
             "require_sensitivity=False to render an explicitly incomplete draft."
         )
 

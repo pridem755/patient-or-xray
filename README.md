@@ -22,10 +22,10 @@ An earlier design carried a second independently trained inferential dataset and
 | ---- | ------ |
 | Python | 3.10 or newer is declared; CI uses 3.11, and the last full local run used 3.14 |
 | Software tests | CPU only; no dataset, Drive account or GPU |
-| Notebooks 02-05 | The study data below; no GPU |
-| Notebooks 06 and 08 | The `train` extra; a GPU is strongly recommended |
-| Notebook 09 | The `train` extra, because it loads every checkpoint to verify it; no GPU |
-| Notebook 11 | A GPU, unless `posthoc.rescore_patients_per_fold` is `0` |
+| Notebooks 01-04 | The study data below; no GPU |
+| Notebooks 05 and 06 | The `train` extra; a GPU is strongly recommended |
+| Notebook 07 | The `train` extra, because it loads every checkpoint to verify it; no GPU |
+| Notebook 08 | A GPU, unless `posthoc.rescore_patients_per_fold` is `0` |
 
 ### Install
 
@@ -48,7 +48,7 @@ On Windows, clone to a short path. torch installs deeply nested files, and `pip 
 
 ### Tested versions
 
-Dependencies are unpinned apart from `torch>=2.3`, which the training code requires. The test suite last passed from a clean install on Python 3.14.0, numpy 2.5.4, pandas 3.1.1, scipy 1.18.1, scikit-learn 1.9.1, statsmodels 0.15.0, pyarrow 26.0.1 and torch 2.15.0; `requirements-tested.txt` lists the full set. Colab carries different versions, and a local pass does not prove a Colab pass. The versions behind the manuscript were not recorded. Notebook 09 now writes `run_environment_*.csv` beside its results, so later runs record their own.
+Dependencies are unpinned apart from `torch>=2.3`, which the training code requires. The test suite last passed from a clean install on Python 3.14.0, numpy 2.5.4, pandas 3.1.1, scipy 1.18.1, scikit-learn 1.9.1, statsmodels 0.15.0, pyarrow 26.0.1 and torch 2.15.0; `requirements-tested.txt` lists the full set. Colab carries different versions, and a local pass does not prove a Colab pass. The versions behind the manuscript were not recorded. Notebook 07 now writes `run_environment_*.csv` beside its results, so later runs record their own.
 
 ### Data access
 
@@ -63,11 +63,11 @@ Place the following under the artifact root, which is `paths.drive_root`:
 | `data/metadata/mimic-cxr/patients.csv` | Age and sex, decompressed | MIMIC-IV |
 | `data/manifests/mimic-cxr_manifest.txt` | One held image name per line | Prepared upstream |
 | `data/raw_zips/mimic_images.zip` | 8-bit single-channel 224x224 images, one per patient. Needed only to build a missing image cache | Prepared upstream |
-| `data/image_cache/mimic-cxr/` | `shard_*.npy`, `index.parquet` and `manifest.json` | Written by notebook 05 |
+| `data/image_cache/mimic-cxr/` | `shard_*.npy`, `index.parquet` and `manifest.json` | Written by notebook 04 |
 
-**Known gap.** This repository does not contain the step that selects one image per patient, resizes it and writes the archive and manifest. Notebook 02 refuses a patient with more than one retained image, and notebook 05 refuses any other image size, so a researcher starting from PhysioNet must reproduce that step before notebook 02 will run. The rule that chose each patient's image is not recorded here, so a rebuilt cohort may differ from the study's.
+**Known gap.** This repository does not contain the step that selects one image per patient, resizes it and writes the archive and manifest. Notebook 01 refuses a patient with more than one retained image, and notebook 04 refuses any other image size, so a researcher starting from PhysioNet must reproduce that step before notebook 01 will run. The rule that chose each patient's image is not recorded here, so a rebuilt cohort may differ from the study's.
 
-**Running from an existing cache.** Notebooks 05, 06, 08 and 11 run from the image cache alone, so the archive can be absent. Notebook 05 checks the cache against the cohort, folds and preprocessing settings, re-hashes every image and never replaces it unless `ALLOW_CACHE_REBUILD = True`. Only a different cohort or image size needs the original images.
+**Running from an existing cache.** Notebooks 04, 05, 06 and 08 run from the image cache alone, so the archive can be absent. Notebook 04 checks the cache against the cohort, folds and preprocessing settings, re-hashes every image and never replaces it unless `ALLOW_CACHE_REBUILD = True`. Only a different cohort or image size needs the original images.
 
 ### Configuring paths
 
@@ -93,9 +93,9 @@ Choose the cheapest mode that answers your question.
 | Inference from existing checkpoints | Checkpoints, cohort, folds, image cache | 06 with `ALLOW_TRAINING = False`, then 08 and 09 | One inference pass per fold |
 | Full training | Everything in Data access | 02 through 09, with `ALLOW_TRAINING = True` in 06 | GPU hours |
 
-Notebook 06 stops rather than training when a checkpoint is absent, so a wrong path cannot start a run by accident. Set `ALLOW_TRAINING = True` only to train deliberately.
+Notebook 05 stops rather than training when a checkpoint is absent, so a wrong path cannot start a run by accident. Set `ALLOW_TRAINING = True` only to train deliberately.
 
-`posthoc.source_hashes` points notebooks 09 and 11 at artifacts written under older hashes. Regeneration order after a configuration change is 02, 03, 04, `scripts/restamp_checkpoints.py`, 06 (inference only), 08, 09.
+`posthoc.source_hashes` points notebooks 07 and 08 at artifacts written under older hashes. Regeneration order after a configuration change is 01, 02, 03, `scripts/restamp_checkpoints.py`, 05 (inference only), 06, 07.
 
 ### Notebooks
 
@@ -103,14 +103,14 @@ Run them in order from a fresh kernel. Notebook numbers 01, 07 and 10 are unused
 
 | Notebook | Purpose | Main outputs |
 | -------- | ------- | ------------ |
-| `02_build_cohorts` | Build and validate the cohort | `data/cohorts/cohort_*`, `flow_*`, `audit_*` |
-| `03_power_gate` | Assign analysis tiers | `outputs/analysis/label_tiers_*`, `tier_sensitivity_*` |
-| `04_freeze_prereg` | Freeze the config, assign folds, render the plan | `data/splits/folds_*`, `fingerprints_*`, `outputs/analysis/study_config_*`, `analysis_plan_*` |
-| `05_cache_images` | Pack the image cache | `data/image_cache/mimic-cxr/` |
-| `06_train` | Train and score held-out folds | `models/*.pt`, `outputs/scores/oof_*` |
-| `08_calibrate_and_threshold` | Fit calibration and thresholds | `outputs/scores/val_*`, `decisions_*`, `outputs/calibration/` |
-| `09_primary_analysis` | Primary AP-PA analysis | `outputs/posthoc/acquisition_gaps_*`, `run_environment_*` and related tables |
-| `11_posthoc_analyses` | Verify artifacts and run post hoc analyses | `outputs/posthoc/` |
+| `01_build_cohorts` | Build and validate the cohort | `data/cohorts/cohort_*`, `flow_*`, `audit_*` |
+| `02_power_gate` | Assign analysis tiers | `outputs/analysis/label_tiers_*`, `tier_sensitivity_*` |
+| `03_freeze_prereg` | Freeze the config, assign folds, render the plan | `data/splits/folds_*`, `fingerprints_*`, `outputs/analysis/study_config_*`, `analysis_plan_*` |
+| `04_cache_images` | Pack the image cache | `data/image_cache/mimic-cxr/` |
+| `05_train` | Train and score held-out folds | `models/*.pt`, `outputs/scores/oof_*` |
+| `06_calibrate_and_threshold` | Fit calibration and thresholds | `outputs/scores/val_*`, `decisions_*`, `outputs/calibration/` |
+| `07_primary_analysis` | Primary AP-PA analysis | `outputs/posthoc/acquisition_gaps_*`, `run_environment_*` and related tables |
+| `08_posthoc_analyses` | Verify artifacts and run post hoc analyses | `outputs/posthoc/` |
 
 Hash-stamped names mean a table from an older configuration is never mistaken for a current one. Read `acquisition_gaps_*`, column `reading`, for the conclusion on each label; it applies the interpretation hierarchy described below.
 
@@ -121,19 +121,19 @@ The manuscript's numbers have not yet been checked against saved artifacts in th
 With access to them, and without retraining:
 
 1. Read the hashes in the filenames under `outputs/scores/`, and set `posthoc.source_hashes` if they differ from the current ones.
-2. Run notebook 09, then notebook 11.
+2. Run notebook 07, then notebook 08.
 3. Check `outputs/posthoc/numerical_comparison.csv` and `primary_decision_flips_*`. Any mismatch must be investigated.
 
 | Manuscript item | Source | Written by | Columns |
 | --------------- | ------ | ---------- | ------- |
-| Table 2 | `data/cohorts/flow_*`, `cohort_*` | 02 | Flow steps; `view`, `sex`, `age` |
-| Table 3 | `outputs/analysis/cell_power_*`, `label_tiers_*` | 03 | `n_a` (PA), `n_b` (AP), `mde`, `tier` |
-| Table 4 | `outputs/analysis/acquisition_coupling_*` | 03 | `odds_ratio`, `ci_low`, `ci_high`, `p_value` |
+| Table 2 | `data/cohorts/flow_*`, `cohort_*` | 01 | Flow steps; `view`, `sex`, `age` |
+| Table 3 | `outputs/analysis/cell_power_*`, `label_tiers_*` | 02 | `n_a` (PA), `n_b` (AP), `mde`, `tier` |
+| Table 4 | `outputs/analysis/acquisition_coupling_*` | 02 | `odds_ratio`, `ci_low`, `ci_high`, `p_value` |
 | Tables 5, 6, 7 | `config/study_config.yaml` | Not generated | `model`, `analysis` |
-| Table 8 | `outputs/posthoc/acquisition_gaps_*` | 09 | `fnr_PA`, `fnr_AP`, `gap_raw`, `raw_ci_*`, `gap_standardised`, `magnitude_change`, `magnitude_ci_*` |
-| Holm p-values and verdicts | `acquisition_gaps_*` | 09 | `p_adjusted`, `verdict`, `within_margin`, `reading` |
-| Figure 2 | Displayed by notebook 09 cell 13 | 09 | Not saved to a file |
-| No Finding | `acquisition_gaps_*` | 09 | Row with `tier` of `exploratory` |
+| Table 8 | `outputs/posthoc/acquisition_gaps_*` | 07 | `fnr_PA`, `fnr_AP`, `gap_raw`, `raw_ci_*`, `gap_standardised`, `magnitude_change`, `magnitude_ci_*` |
+| Holm p-values and verdicts | `acquisition_gaps_*` | 07 | `p_adjusted`, `verdict`, `within_margin`, `reading` |
+| Figure 2 | Displayed by notebook 07 cell 13 | 07 | Not saved to a file |
+| No Finding | `acquisition_gaps_*` | 07 | Row with `tier` of `exploratory` |
 | Macro-AUROC | Not traced | None | No exported output holds this figure |
 
 `raw_ci_*` is a Wald interval from `two_proportion_test`. Bootstrap intervals use `splits.seed`, recorded as `bootstrap_seed`. Saved bootstrap intervals reproduce only from the same rows in the same order, so do not re-sort `decisions_*`.
@@ -154,9 +154,9 @@ With access to them, and without retraining:
 | `trained under fold mapping` or `folds match but` | The partition changed since training | Restore the partition, or retrain that fold. Do not restamp |
 | `trained on cohort ...` | The cohort stamp moved | Run `scripts/restamp_checkpoints.py --dry-run` |
 | `could not be read as a checkpoint` | Truncated file, or one holding more than tensors and plain values | Treat it as damaged or untrusted; restore or retrain |
-| `stopped while writing` or `are damaged` | Notebook 08 was interrupted while writing | Set `RECOVER_PARTIAL_RUN = True` to move those outputs aside and write them again |
-| `whole but differ from this run` | Saved notebook 08 outputs do not match a fresh calculation | Read the listed differences. If the saved files are outdated, set `OVERWRITE_DERIVED_OUTPUTS = True`, then rerun notebooks 09 and 11 |
-| `[uncalibrated: ...]` in notebook 08 | Too few explicit negatives for a label | Expected for some labels; the label stays at `T = 1` |
+| `stopped while writing` or `are damaged` | Notebook 06 was interrupted while writing | Set `RECOVER_PARTIAL_RUN = True` to move those outputs aside and write them again |
+| `whole but differ from this run` | Saved notebook 06 outputs do not match a fresh calculation | Read the listed differences. If the saved files are outdated, set `OVERWRITE_DERIVED_OUTPUTS = True`, then rerun notebooks 07 and 08 |
+| `[uncalibrated: ...]` in notebook 06 | Too few explicit negatives for a label | Expected for some labels; the label stays at `T = 1` |
 | `No module named 'torch'` | The `train` extra is not installed | `pip install -e ".[train]"` |
 
 ---
@@ -508,14 +508,14 @@ patient-or-xray/
 │       └── performance.py
 │
 ├── notebooks/
-│   ├── 02_build_cohorts.ipynb
-│   ├── 03_power_gate.ipynb
-│   ├── 04_freeze_prereg.ipynb
-│   ├── 05_cache_images.ipynb
-│   ├── 06_train.ipynb
-│   ├── 08_calibrate_and_threshold.ipynb
-│   ├── 09_primary_analysis.ipynb
-│   └── 11_posthoc_analyses.ipynb
+│   ├── 01_build_cohorts.ipynb
+│   ├── 02_power_gate.ipynb
+│   ├── 03_freeze_prereg.ipynb
+│   ├── 04_cache_images.ipynb
+│   ├── 05_train.ipynb
+│   ├── 06_calibrate_and_threshold.ipynb
+│   ├── 07_primary_analysis.ipynb
+│   └── 08_posthoc_analyses.ipynb
 │
 ├── docs/posthoc_report.md
 ├── prereg/analysis_plan.md
@@ -584,7 +584,7 @@ Primary AP–PA analysis
 Post hoc analyses + artifact verification
 ```
 
-Notebook 09 writes to `outputs/posthoc/` so saved originals are never replaced. Notebook 11 re-scores a sample from each checkpoint on GPU and compares rebuilt decisions with the saved ones, so notebook 09's tables should not be relied on until it finishes. The 85% and 95% operating points in notebook 11 are post hoc.
+Notebook 07 writes to `outputs/posthoc/` so saved originals are never replaced. Notebook 08 re-scores a sample from each checkpoint on GPU and compares rebuilt decisions with the saved ones, so notebook 07's tables should not be relied on until it finishes. The 85% and 95% operating points in notebook 08 are post hoc.
 
 A downstream artifact should never be reused when its required upstream provenance no longer matches.
 
@@ -606,7 +606,7 @@ The five skipped tests are explicitly marked illustrative doctests rather than s
 
 CI runs the same checks on every push with synthetic fixtures, so it needs no patient data, Drive credentials or GPU. `pre-commit install` runs ruff before each commit.
 
-`tests/test_golden_statistics.py` pins the statistical chain to values recorded before a change, on synthetic data. A failure there means a calculation moved, which is a scientific change to document rather than a test to update. Notebooks 02 to 05 run unstubbed on a synthetic tree; notebooks 08, 09 and 11 run with inference stubbed; notebook 06 runs up to its training guard.
+`tests/test_golden_statistics.py` pins the statistical chain to values recorded before a change, on synthetic data. A failure there means a calculation moved, which is a scientific change to document rather than a test to update. Notebooks 01 to 04 run unstubbed on a synthetic tree; notebooks 06, 07 and 08 run with inference stubbed; notebook 05 runs up to its training guard.
 
 The model-training test suite contains **55 executing tests** covering critical behaviors including checkpoint provenance, wrong split rejection, wrong membership rejection, site and fold mismatches, reordered labels, architecture mismatches, cohort mismatches, missing provenance, provenance bypass attempts, train/validation overlap, prohibited horizontal flipping, best-epoch restoration, and prediction-ID alignment.
 
@@ -641,7 +641,7 @@ Configuration hashes, realized split fingerprints, checkpoint metadata, artifact
 
 The manuscript reports results from notebooks already run, with artifacts saved in the study's private Drive. Those artifacts have not yet been checked against the current code.
 
-Existing trained models do **not automatically require GPU retraining**. Notebooks 09 and 11 test the real checkpoints at runtime. If a checkpoint fails its provenance assertions, it must not be reused.
+Existing trained models do **not automatically require GPU retraining**. Notebooks 07 and 08 test the real checkpoints at runtime. If a checkpoint fails its provenance assertions, it must not be reused.
 
 Following changes to downstream analysis configuration, stale artifacts should be regenerated according to their dependency boundary rather than indiscriminately retraining the entire pipeline.
 
@@ -699,7 +699,7 @@ FNR is also threshold-dependent, making calibration and operating-point selectio
 
 ## Project Status
 
-A manuscript draft exists. The code runs end to end on synthetic data, and notebooks 02 to 05 have run in a Jupyter kernel from a clean install. The new analyses in notebooks 09 and 11 have not yet run on study data.
+A manuscript draft exists. The code runs end to end on synthetic data, and notebooks 01 to 04 have run in a Jupyter kernel from a clean install. The new analyses in notebooks 07 and 08 have not yet run on study data.
 
 `docs/posthoc_report.md` lists what remains, including where the draft and the code disagree. The largest gap for outside researchers is the missing image retrieval step.
 
