@@ -604,7 +604,7 @@ ruff clean
 
 The five skipped tests are explicitly marked illustrative doctests rather than silently missing executable coverage.
 
-CI runs the same checks on every push with synthetic fixtures, so it needs no patient data, Drive credentials or GPU. `pre-commit install` runs ruff before each commit.
+CI runs the same checks on every push with synthetic fixtures, so it needs no patient data, Drive credentials or GPU.
 
 `tests/test_golden_statistics.py` pins the statistical chain to values recorded before a change, on synthetic data. A failure there means a calculation moved, which is a scientific change to document rather than a test to update. Notebooks 01 to 04 run unstubbed on a synthetic tree; notebooks 06, 07 and 08 run with inference stubbed; notebook 05 runs up to its training guard.
 
