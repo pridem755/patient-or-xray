@@ -37,6 +37,8 @@ __all__ = [
     "benjamini_hochberg",
     "per_fold_gaps",
     "hierarchical_reading",
+    "paired_arm_contrast",
+    "bonferroni_intervals",
 ]
 
 EQUIVALENCE_MARGIN = 0.02
@@ -57,6 +59,10 @@ DEFAULT_AGE_BAND_LABELS: tuple[str, ...] = ("18-39", "40-59", "60-79", "80+")
 DEFAULT_REFERENCE_MIX: dict[str, float] = {"AP": 0.5, "PA": 0.5}
 
 _ALPHA_TOLERANCE = 1e-12
+
+_CI_METHOD = "percentile_patient_bootstrap"
+
+_REFERENCE_METHOD = "pooled_disease_positive_age_sex_rebuilt_per_replicate"
 
 
 class FairnessError(ValueError):
@@ -118,6 +124,9 @@ class StandardisedGap:
     usable_replicates: int = 0
     attempted_replicates: int = 0
     replicates_with_dropped_strata: int = 0
+    ci_level: float = 0.95
+    seed: int | None = None
+    reference_method: str = ""
 
     @property
     def verdict(self) -> str:
@@ -171,6 +180,11 @@ class StandardisedGap:
         return bool(self.magnitude_ci_low >= -self.equivalence_margin
                     and self.magnitude_ci_high <= self.equivalence_margin)
 
+    @property
+    def magnitude_ci_excludes_zero(self) -> bool:
+        """True when the magnitude-change interval lies wholly on one side of zero."""
+        return self.magnitude_direction in ("shrinks", "widens")
+
     def as_row(self) -> dict:
         return {
             "label": self.label, "site": self.site, "stratum": self.stratum,
@@ -193,6 +207,12 @@ class StandardisedGap:
             "attempted_replicates": self.attempted_replicates,
             "replicates_with_dropped_strata": self.replicates_with_dropped_strata,
             "n_a": self.n_a, "n_b": self.n_b,
+            "magnitude_ci_excludes_zero": self.magnitude_ci_excludes_zero,
+            "attenuation_detected": self.magnitude_direction == "shrinks",
+            "amplification_detected": self.magnitude_direction == "widens",
+            "discarded_replicates": self.attempted_replicates - self.usable_replicates,
+            "ci_level": self.ci_level, "ci_method": _CI_METHOD,
+            "reference_method": self.reference_method, "bootstrap_seed": self.seed,
         }
 
 
@@ -744,13 +764,19 @@ def demographic_support(
     (ok, note, detail)
         ``detail`` gives, per arm and stratum, the positive count, the arm's observed
         share, the reference share it will be moved to, and the distance between them.
+        Where decisions are present it also gives the stratum's false-negative rate.
+        ``support_issue`` names the first criterion a row fails, and
+        ``dropped_reference_weight`` is the reference share of strata absent from an
+        arm, which the point estimate excludes.
     """
     reference = reference_distribution(frame, label, strata=strata)
     if reference.empty:
         return False, "no positive patients", pd.DataFrame()
 
-    truth = f"{label}_true"
+    truth, predicted = f"{label}_true", f"{label}_predicted"
+    has_decisions = predicted in frame.columns
     rows, problems = [], []
+    absent_strata: set[str] = set()
     for arm in levels:
         positives = frame[(frame[view_col] == arm) & (frame[truth] == 1)]
         total = len(positives)
@@ -763,6 +789,19 @@ def demographic_support(
             observed = n / total if total else float("nan")
             distance = abs(observed - target) if total else float("nan")
             ratio = (float(target) / observed) if observed else float("inf")
+            fnr = float("nan")
+            if has_decisions and n:
+                fnr = float((positives.loc[mask, predicted] == 0).mean())
+            name = f"{arm}/{'x'.join(str(v) for v in values)}"
+            issue = ""
+            if n < min_positives:
+                issue = f"fewer than {min_positives} positives"
+            elif ratio > max_reweight_ratio:
+                issue = f"weight ratio above {max_reweight_ratio}"
+            elif not np.isnan(distance) and distance > max_reweight_distance:
+                issue = f"reweight distance above {max_reweight_distance}"
+            if n == 0:
+                absent_strata.add(" x ".join(str(v) for v in values))
             rows.append({
                 "arm": arm, "stratum": " x ".join(str(v) for v in values),
                 "n_positive": n,
@@ -770,8 +809,9 @@ def demographic_support(
                 "reference_share": round(float(target), 4),
                 "reweight_distance": round(distance, 4) if total else float("nan"),
                 "reweight_ratio": round(ratio, 2) if np.isfinite(ratio) else float("inf"),
+                "fnr": fnr,
+                "support_issue": issue,
             })
-            name = f"{arm}/{'x'.join(str(v) for v in values)}"
             if n < min_positives:
                 problems.append(f"{name}: {n} positives")
             elif ratio > max_reweight_ratio:
@@ -780,7 +820,13 @@ def demographic_support(
                 problems.append(
                     f"{name}: observed {observed:.2f} reweighted to {float(target):.2f}"
                 )
-    return (not problems), "; ".join(problems), pd.DataFrame(rows)
+    detail = pd.DataFrame(rows)
+    detail["dropped_reference_weight"] = float(sum(
+        float(weight) for key, weight in reference.items()
+        if " x ".join(str(v) for v in (key if isinstance(key, tuple) else (key,)))
+        in absent_strata
+    ))
+    return (not problems), "; ".join(problems), detail
 
 
 @dataclass
@@ -793,6 +839,8 @@ class AcquisitionAnalysis:
     standardised: StandardisedGap
     support: pd.DataFrame = field(default_factory=pd.DataFrame)
     notes: list[str] = field(default_factory=list)
+    standardised_rates: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    draws: dict[str, np.ndarray] = field(default_factory=dict, repr=False)
 
     def as_row(self) -> dict:
         row = self.standardised.as_row()
@@ -802,6 +850,9 @@ class AcquisitionAnalysis:
             "raw_significant": self.raw.significant,
             "notes": "; ".join(self.notes),
         })
+        for level, (point, low, high) in self.standardised_rates.items():
+            row.update({f"fnr_std_{level}": point, f"fnr_std_{level}_ci_low": low,
+                        f"fnr_std_{level}_ci_high": high})
         return row
 
 
@@ -841,6 +892,10 @@ def analyse_acquisition(
     standardisation target is estimated, and holding it fixed would omit its
     sampling error from the interval on ΔGap. The point estimate uses the
     observed-sample reference.
+
+    The standardised rate of each arm is returned alongside, with intervals from the
+    same replicates as the standardised gap. The draws are kept on the result, not
+    exported, for supplementary intervals at other confidence levels.
     """
     notes: list[str] = []
     truth, predicted = f"{label}_true", f"{label}_predicted"
@@ -867,8 +922,8 @@ def analyse_acquisition(
     )
     n_strata = int(stratum_code.max()) + 1 if len(stratum_code) else 0
 
-    def gaps(order: np.ndarray | None) -> tuple[float, float, int]:
-        """Raw and standardised gaps for one resample, and strata dropped.
+    def gaps(order: np.ndarray | None) -> tuple[float, float, int, float, float]:
+        """Raw and standardised gaps for one resample, strata dropped, and arm rates.
 
         The reference is rebuilt from ``order`` rather than held fixed, so its
         sampling error enters the interval. A stratum absent from either arm in
@@ -883,7 +938,7 @@ def analyse_acquisition(
 
         raw = _rate(m, exp) - _rate(m, ref)
         if not n_strata:
-            return raw, float("nan"), 0
+            return raw, float("nan"), 0, float("nan"), float("nan")
 
         counts = np.bincount(code, minlength=n_strata)
         rates = np.zeros((2, n_strata))
@@ -903,13 +958,14 @@ def analyse_acquisition(
         weights = counts * usable
         total_weight = weights.sum()
         if total_weight == 0:
-            return raw, float("nan"), dropped
+            return raw, float("nan"), dropped, float("nan"), float("nan")
 
         weights = weights / total_weight
         standardised = float((weights * (rates[0] - rates[1])).sum())
-        return raw, standardised, dropped
+        return (raw, standardised, dropped,
+                float((weights * rates[0]).sum()), float((weights * rates[1]).sum()))
 
-    raw_point, std_point, point_dropped = gaps(None)
+    raw_point, std_point, point_dropped, exp_point, ref_point = gaps(None)
     if point_dropped:
         notes.append(
             f"{point_dropped} stratum/strata absent from one arm and excluded "
@@ -919,10 +975,11 @@ def analyse_acquisition(
     rng = np.random.default_rng(seed)
     n = len(missed)
     raw_draws, std_draws, delta_draws, magnitude_draws = [], [], [], []
+    exp_draws, ref_draws = [], []
     replicates_with_dropped = 0
     for _ in range(replicates):
         order = rng.integers(0, n, n)
-        r, st, dropped = gaps(order)
+        r, st, dropped, rate_exp, rate_ref = gaps(order)
         # Preserving valid raw replicates independently of standardisation
         if not np.isnan(r):
             raw_draws.append(r)
@@ -932,6 +989,8 @@ def analyse_acquisition(
         std_draws.append(st)
         delta_draws.append(r - st)
         magnitude_draws.append(abs(st) - abs(r))
+        exp_draws.append(rate_exp)
+        ref_draws.append(rate_ref)
 
     def interval(draws: list[float]) -> tuple[float, float]:
         if len(draws) < 100:
@@ -955,8 +1014,17 @@ def analyse_acquisition(
         equivalence_margin=equivalence_margin,
         usable_replicates=len(delta_draws), attempted_replicates=replicates,
         n_a=raw_estimate.n_a, n_b=raw_estimate.n_b,
+        ci_level=ci, seed=seed, reference_method=_REFERENCE_METHOD,
     )
     standardised.replicates_with_dropped_strata = replicates_with_dropped
+    standardised_rates = {
+        levels[1]: (exp_point, *interval(exp_draws)),
+        levels[0]: (ref_point, *interval(ref_draws)),
+    }
+    draws = {name: np.asarray(values, dtype=float) for name, values in (
+        ("raw", raw_draws), ("standardised", std_draws), ("delta", delta_draws),
+        ("magnitude", magnitude_draws), (f"fnr_std_{levels[1]}", exp_draws),
+        (f"fnr_std_{levels[0]}", ref_draws))}
     if replicates_with_dropped:
         share = replicates_with_dropped / max(1, replicates)
         notes.append(
@@ -984,7 +1052,8 @@ def analyse_acquisition(
             )
             standardised.positivity_ok = False
     return AcquisitionAnalysis(label=label, site=site, raw=raw_estimate,
-                               standardised=standardised, support=support, notes=notes)
+                               standardised=standardised, support=support, notes=notes,
+                               standardised_rates=standardised_rates, draws=draws)
 
 
 # --- Interaction ---
@@ -1188,6 +1257,148 @@ def per_fold_gaps(
                 "ci_low": test["ci_low"], "ci_high": test["ci_high"], "note": "",
             })
     return pd.DataFrame(rows)
+
+
+def _percentile_interval(draws: np.ndarray, ci: float) -> tuple[float, float]:
+    """Percentile interval, or ``nan`` with fewer than 100 draws."""
+    if len(draws) < 100:
+        return float("nan"), float("nan")
+    low, high = (1 - ci) / 2 * 100, (1 + ci) / 2 * 100
+    return float(np.percentile(draws, low)), float(np.percentile(draws, high))
+
+
+def paired_arm_contrast(
+    first: pd.DataFrame,
+    second: pd.DataFrame,
+    label: str,
+    *,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    id_col: str = "patient_id",
+    fold_col: str = "fold",
+    replicates: int = 2000,
+    ci: float = 0.95,
+    seed: int = 42,
+) -> dict:
+    """Raw AP-PA gap under two decision sets for the same patients, and the change.
+
+    Used to compare calibration arms. Each replicate resamples disease-positive
+    patients once and recomputes both gaps from that resample, so the interval on
+    the change keeps the pairing. ``delta_signed`` is ``gap_second - gap_first``;
+    ``delta_magnitude`` is ``|gap_second| - |gap_first|``.
+
+    Raises
+    ------
+    FairnessError
+        If the frames differ in patients, labels, views, folds or eligibility, since
+        only the decisions may differ between arms.
+    """
+    truth, predicted = f"{label}_true", f"{label}_predicted"
+    for name, frame in (("first", first), ("second", second)):
+        for column in (id_col, truth, predicted, view_col):
+            if column not in frame.columns:
+                raise FairnessError(f"{name} frame lacks {column!r}")
+        if frame[id_col].duplicated().any():
+            raise FairnessError(f"{name} frame has duplicated {id_col}")
+    a = first.set_index(id_col).sort_index()
+    b = second.set_index(id_col).sort_index()
+    if not a.index.equals(b.index):
+        raise FairnessError("the two arms hold different patients")
+    checks = [(truth, "labels"), (view_col, "views")]
+    if fold_col in a.columns and fold_col in b.columns:
+        checks.append((fold_col, "folds"))
+    for column, what in checks:
+        left, right = a[column], b[column]
+        same = (left == right) | (left.isna() & right.isna())
+        if not same.all():
+            raise FairnessError(f"the two arms disagree on {what} for {int((~same).sum())} "
+                                "patient(s)")
+
+    positive = (a[truth] == 1).to_numpy()
+    _require_decisions(a[positive], predicted)
+    _require_decisions(b[positive], predicted)
+    eligible = a[truth].notna().to_numpy()
+    called_a, called_b = a[predicted].to_numpy(), b[predicted].to_numpy()
+    changed = int((called_a[eligible] != called_b[eligible]).sum())
+    changed_pos = int((called_a[positive] != called_b[positive]).sum())
+
+    missed_a = (a.loc[positive, predicted] == 0).to_numpy()
+    missed_b = (b.loc[positive, predicted] == 0).to_numpy()
+    views = a.loc[positive, view_col].to_numpy()
+    is_ref, is_exp = views == levels[0], views == levels[1]
+
+    def gaps(order: np.ndarray | None) -> tuple[float, float]:
+        ma = missed_a if order is None else missed_a[order]
+        mb = missed_b if order is None else missed_b[order]
+        ref = is_ref if order is None else is_ref[order]
+        exp = is_exp if order is None else is_exp[order]
+        return _rate(ma, exp) - _rate(ma, ref), _rate(mb, exp) - _rate(mb, ref)
+
+    gap_a, gap_b = gaps(None)
+    rng = np.random.default_rng(seed)
+    n = len(missed_a)
+    draws_a, draws_b = [], []
+    for _ in range(replicates):
+        ga, gb = gaps(rng.integers(0, n, n))
+        if np.isnan(ga) or np.isnan(gb):
+            continue
+        draws_a.append(ga)
+        draws_b.append(gb)
+    da, db = np.asarray(draws_a), np.asarray(draws_b)
+    row = {
+        "label": label, "n_positive": int(n),
+        f"n_{levels[0]}": int(is_ref.sum()), f"n_{levels[1]}": int(is_exp.sum()),
+        "gap_first": gap_a, "gap_second": gap_b,
+        "delta_signed": gap_b - gap_a,
+        "delta_magnitude": abs(gap_b) - abs(gap_a),
+        "decisions_changed": changed, "decisions_changed_share":
+            changed / int(eligible.sum()) if eligible.any() else float("nan"),
+        "positive_decisions_changed": changed_pos,
+        "usable_replicates": len(da), "attempted_replicates": replicates,
+        "ci_level": ci, "ci_method": "paired " + _CI_METHOD, "bootstrap_seed": seed,
+    }
+    for name, values in (("gap_first", da), ("gap_second", db), ("delta_signed", db - da),
+                         ("delta_magnitude", np.abs(db) - np.abs(da))):
+        row[f"{name}_ci_low"], row[f"{name}_ci_high"] = _percentile_interval(values, ci)
+    return row
+
+
+def bonferroni_intervals(
+    analysis: AcquisitionAnalysis, family_size: int, *, alpha: float = 0.05
+) -> dict:
+    """Supplementary intervals at the Bonferroni level ``1 - alpha / family_size``.
+
+    Taken from the draws ``analyse_acquisition`` already made, so no new resampling
+    occurs. The primary intervals and decision rules are unaffected; ``verdict`` here
+    is what the existing rule would read from these wider intervals.
+    ``draws_per_tail`` is the expected number of draws beyond each bound, a measure
+    of how stable the extreme percentiles are.
+    """
+    from dataclasses import replace
+
+    if family_size < 1:
+        raise FairnessError(f"family_size must be positive, got {family_size}")
+    if not analysis.draws:
+        raise FairnessError(f"{analysis.label}: no bootstrap draws were kept")
+    level = 1 - alpha / family_size
+    raw = _percentile_interval(analysis.draws["raw"], level)
+    std = _percentile_interval(analysis.draws["standardised"], level)
+    magnitude = _percentile_interval(analysis.draws["magnitude"], level)
+    usable = len(analysis.draws["magnitude"])
+    rewritten = replace(analysis.standardised, magnitude_ci_low=magnitude[0],
+                        magnitude_ci_high=magnitude[1])
+    return {
+        "label": analysis.label, "site": analysis.site, "family_size": family_size,
+        "ci_level": level, "ci_method": _CI_METHOD,
+        "raw_bootstrap_ci_low": raw[0], "raw_bootstrap_ci_high": raw[1],
+        "std_ci_low": std[0], "std_ci_high": std[1],
+        "magnitude_ci_low": magnitude[0], "magnitude_ci_high": magnitude[1],
+        "verdict": rewritten.verdict, "within_margin": rewritten.within_margin,
+        "magnitude_direction": rewritten.magnitude_direction,
+        "usable_replicates": usable,
+        "draws_per_tail": usable * (1 - level) / 2,
+        "status": "supplementary post hoc",
+    }
 
 
 def hierarchical_reading(frame: pd.DataFrame, *, meaningful: float) -> pd.DataFrame:

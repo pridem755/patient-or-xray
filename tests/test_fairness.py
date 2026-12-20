@@ -968,3 +968,231 @@ class TestTwoProportionInterval:
         small = two_proportion_test(self._frame(0.26, 0.16, n=2000), LABEL)
         large = two_proportion_test(self._frame(0.26, 0.16, n=40000), LABEL)
         assert (small["ci_high"] - small["ci_low"]) > (large["ci_high"] - large["ci_low"])
+
+class TestStandardisedArmRates:
+    """Standardised FNR per arm, from the same replicates as the standardised gap."""
+
+    def _frame(self):
+        return acquisition_cohort(lambda ap, old, age: np.where(ap, 0.10, 0.20)
+                                  + np.where(old, 0.05, 0.0), n=12000)
+
+    def test_arm_rates_difference_is_the_standardised_gap(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        result = analyse_acquisition(self._frame(), LABEL, replicates=300)
+        ap, pa = result.standardised_rates["AP"][0], result.standardised_rates["PA"][0]
+        assert ap - pa == pytest.approx(result.standardised.gap_standardised, abs=1e-12)
+
+    def test_arm_rates_match_a_hand_standardisation(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = self._frame()
+        result = analyse_acquisition(frame, LABEL, replicates=200)
+        positives = frame[frame[f"{LABEL}_true"] == 1]
+        weights = positives.groupby(["age_band", "sex"]).size() / len(positives)
+        assert weights.sum() == pytest.approx(1.0)
+        missed = positives[f"{LABEL}_predicted"] == 0
+        for view in ("AP", "PA"):
+            rates = missed[positives.view == view].groupby(
+                [positives.age_band, positives.sex]).mean()
+            hand = float((weights * rates).sum())
+            assert result.standardised_rates[view][0] == pytest.approx(hand, abs=1e-12)
+
+    def test_arm_intervals_bracket_their_points(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        row = analyse_acquisition(self._frame(), LABEL, replicates=400).as_row()
+        for view in ("AP", "PA"):
+            assert row[f"fnr_std_{view}_ci_low"] <= row[f"fnr_std_{view}"] \
+                <= row[f"fnr_std_{view}_ci_high"]
+
+    def test_existing_estimates_are_unchanged_by_the_additions(self):
+        """The arm rates must not consume random numbers or move any interval."""
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = self._frame()
+        first = analyse_acquisition(frame, LABEL, replicates=300, seed=7).as_row()
+        second = analyse_acquisition(frame, LABEL, replicates=300, seed=7).as_row()
+        keys = ["gap_raw", "raw_ci_low", "raw_ci_high", "gap_standardised", "std_ci_low",
+                "std_ci_high", "magnitude_ci_low", "magnitude_ci_high", "verdict"]
+        assert {k: first[k] for k in keys} == {k: second[k] for k in keys}
+        assert len(analyse_acquisition(frame, LABEL, replicates=300).draws["magnitude"]) \
+            == first["usable_replicates"]
+
+    def test_interval_metadata_is_exported(self):
+        from pxr.stats.fairness import _CI_METHOD, _REFERENCE_METHOD, analyse_acquisition
+
+        row = analyse_acquisition(self._frame(), LABEL, replicates=200, seed=3,
+                                  ci=0.9).as_row()
+        assert row["ci_level"] == 0.9 and row["bootstrap_seed"] == 3
+        assert row["ci_method"] == _CI_METHOD
+        assert row["reference_method"] == _REFERENCE_METHOD
+        assert row["discarded_replicates"] == 0
+
+
+class TestMagnitudeFlags:
+    """Detectable change and practical equivalence are reported separately."""
+
+    def _gap(self, low, high):
+        from pxr.stats.fairness import StandardisedGap
+
+        return StandardisedGap(label=LABEL, site="s", stratum="view", gap_raw=-0.06,
+                               gap_standardised=-0.05, delta=-0.01,
+                               magnitude_ci_low=low, magnitude_ci_high=high)
+
+    def test_attenuation_inside_the_margin_sets_both_flags(self):
+        row = self._gap(-0.014, -0.007).as_row()
+        assert row["verdict"] == "demographic_attenuation"
+        assert row["attenuation_detected"] and row["within_margin"]
+        assert row["magnitude_ci_excludes_zero"] and not row["amplification_detected"]
+
+    def test_an_interval_covering_zero_detects_nothing(self):
+        row = self._gap(-0.01, 0.003).as_row()
+        assert not row["magnitude_ci_excludes_zero"]
+        assert not row["attenuation_detected"] and not row["amplification_detected"]
+
+    def test_amplification(self):
+        row = self._gap(0.01, 0.03).as_row()
+        assert row["amplification_detected"] and row["verdict"] == "demographic_masking"
+
+
+class TestSupportDetail:
+    def test_stratum_rates_and_dropped_weight(self):
+        from pxr.stats.fairness import demographic_support
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.1, 0.2), n=6000)
+        frame = frame[~((frame.view == "AP") & (frame.age_band == "18-39")
+                        & (frame.sex == "Male"))]
+        ok, _, detail = demographic_support(frame, LABEL)
+        assert not ok
+        absent = detail[(detail.arm == "AP") & (detail.stratum == "18-39 x Male")]
+        assert absent.n_positive.iloc[0] == 0 and np.isnan(absent.fnr.iloc[0])
+        assert absent.support_issue.iloc[0].startswith("fewer than")
+        weight = detail[(detail.arm == "PA") & (detail.stratum == "18-39 x Male")]
+        assert detail.dropped_reference_weight.iloc[0] == pytest.approx(
+            weight.reference_share.iloc[0], abs=1e-4)
+        present = detail[detail.n_positive > 0]
+        assert present.fnr.between(0, 1).all()
+
+    def test_support_without_decisions_still_runs(self):
+        from pxr.stats.fairness import demographic_support
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.1, 0.2), n=3000)
+        _, _, detail = demographic_support(frame.drop(columns=f"{LABEL}_predicted"), LABEL)
+        assert detail.fnr.isna().all()
+        assert detail.dropped_reference_weight.iloc[0] == 0
+
+
+class TestPairedArmContrast:
+    def _arms(self):
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.1, 0.2), n=8000)
+        frame["fold"] = np.arange(len(frame)) % 5
+        second = frame.copy()
+        flip = (second[f"{LABEL}_true"] == 1) & (second.view == "PA")
+        rng = np.random.default_rng(1)
+        rescue = flip & (second[f"{LABEL}_predicted"] == 0) & (rng.random(len(frame)) < 0.5)
+        second.loc[rescue, f"{LABEL}_predicted"] = 1.0
+        return frame, second
+
+    def test_identical_decisions_give_a_zero_contrast(self):
+        from pxr.stats.fairness import paired_arm_contrast
+
+        frame, _ = self._arms()
+        row = paired_arm_contrast(frame, frame.sample(frac=1, random_state=0), LABEL,
+                                  replicates=300)
+        assert row["delta_signed"] == 0 and row["decisions_changed"] == 0
+        assert row["delta_signed_ci_low"] == 0 and row["delta_signed_ci_high"] == 0
+
+    def test_a_planted_change_is_recovered(self):
+        from pxr.stats.fairness import paired_arm_contrast, two_proportion_test
+
+        first, second = self._arms()
+        row = paired_arm_contrast(first, second, LABEL, replicates=500)
+        expected = (two_proportion_test(second, LABEL)["difference"]
+                    - two_proportion_test(first, LABEL)["difference"])
+        assert row["delta_signed"] == pytest.approx(expected, abs=1e-12)
+        assert row["delta_signed_ci_low"] > 0
+        assert row["delta_magnitude_ci_high"] < 0
+        assert row["positive_decisions_changed"] == row["decisions_changed"] > 0
+
+    def test_the_paired_interval_is_narrower_than_independent_ones(self):
+        from pxr.stats.fairness import paired_arm_contrast
+
+        first, second = self._arms()
+        row = paired_arm_contrast(first, second, LABEL, replicates=500)
+        paired = row["delta_signed_ci_high"] - row["delta_signed_ci_low"]
+        independent = np.hypot(row["gap_first_ci_high"] - row["gap_first_ci_low"],
+                               row["gap_second_ci_high"] - row["gap_second_ci_low"])
+        assert paired < independent
+
+    @pytest.mark.parametrize("column", ["view", f"{LABEL}_true", "fold"])
+    def test_misaligned_arms_are_refused(self, column):
+        from pxr.stats.fairness import FairnessError, paired_arm_contrast
+
+        first, second = self._arms()
+        second = second.copy()
+        if column == "view":
+            second.loc[second.index[0], column] = "PA" if first[column].iloc[0] == "AP" else "AP"
+        elif column == "fold":
+            second.loc[second.index[0], column] = 9
+        else:
+            second.loc[second.index[0], column] = np.nan if first[column].iloc[0] == 1 else 1.0
+        with pytest.raises(FairnessError, match="disagree"):
+            paired_arm_contrast(first, second, LABEL, replicates=100)
+
+    def test_different_patients_are_refused(self):
+        from pxr.stats.fairness import FairnessError, paired_arm_contrast
+
+        first, second = self._arms()
+        with pytest.raises(FairnessError, match="different patients"):
+            paired_arm_contrast(first, second.iloc[1:], LABEL, replicates=100)
+
+    def test_relabelling_flips_the_signed_change(self):
+        from pxr.stats.fairness import paired_arm_contrast
+
+        first, second = self._arms()
+        a = paired_arm_contrast(first, second, LABEL, replicates=300)
+        b = paired_arm_contrast(first, second, LABEL, levels=("AP", "PA"), replicates=300)
+        assert a["delta_signed"] == pytest.approx(-b["delta_signed"], abs=1e-12)
+        assert a["delta_magnitude"] == pytest.approx(b["delta_magnitude"], abs=1e-12)
+
+
+class TestBonferroniIntervals:
+    def _result(self):
+        from pxr.stats.fairness import analyse_acquisition
+
+        frame = acquisition_cohort(lambda ap, old, age: np.where(ap, 0.10, 0.20)
+                                   + np.where(old, 0.05, 0.0), n=12000)
+        return analyse_acquisition(frame, LABEL, replicates=2000)
+
+    def test_wider_than_the_primary_interval(self):
+        from pxr.stats.fairness import bonferroni_intervals
+
+        result = self._result()
+        row = bonferroni_intervals(result, 5)
+        assert row["ci_level"] == pytest.approx(0.99)
+        assert row["magnitude_ci_low"] <= result.standardised.magnitude_ci_low
+        assert row["magnitude_ci_high"] >= result.standardised.magnitude_ci_high
+        assert row["std_ci_low"] <= result.standardised.standardised_ci[0]
+        assert row["draws_per_tail"] == pytest.approx(10.0)
+
+    def test_family_of_one_reproduces_the_primary_interval(self):
+        from pxr.stats.fairness import bonferroni_intervals
+
+        result = self._result()
+        row = bonferroni_intervals(result, 1)
+        assert (row["magnitude_ci_low"], row["magnitude_ci_high"]) == (
+            result.standardised.magnitude_ci_low, result.standardised.magnitude_ci_high)
+        assert row["verdict"] == result.standardised.verdict
+        assert (row["raw_bootstrap_ci_low"], row["raw_bootstrap_ci_high"]) == \
+            result.standardised.raw_ci
+
+    def test_primary_result_is_not_altered(self):
+        from pxr.stats.fairness import bonferroni_intervals
+
+        result = self._result()
+        before = result.as_row()
+        bonferroni_intervals(result, 5)
+        after = result.as_row()
+        assert before == after or all(
+            before[k] == after[k] or (pd.isna(before[k]) and pd.isna(after[k])) for k in before)
