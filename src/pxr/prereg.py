@@ -108,7 +108,7 @@ settled by the single assumed value.
 
 {_table(sens_table, ["label", *cols, "stable"])}
 
-All primary labels stable across the grid: **{stable}**.
+Every label in the table keeps its tier across the grid: **{stable}**.
 """
 
     return f"""# Preregistered Analysis Plan

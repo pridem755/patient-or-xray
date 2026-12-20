@@ -121,6 +121,15 @@ class TestRendering:
         plan = render_analysis_plan(cfg, tiers, coupling, cohorts, sensitivity=sens)
         assert "Sensitivity of the tier assignment" in plan
 
+    def test_the_stability_line_covers_every_tabled_label(self, cfg, tiers, coupling,
+                                                         cohorts):
+        """The stable column spans every label in the table, not only primary ones."""
+        sens = pd.DataFrame({"FNR=20%": ["primary", "descriptive"],
+                             "stable": [True, False]}, index=["Atelectasis", "Pneumothorax"])
+        plan = render_analysis_plan(cfg, tiers, coupling, cohorts, sensitivity=sens)
+        assert "Every label in the table keeps its tier across the grid: **False**" in plan
+        assert "All primary labels stable" not in plan
+
     def test_a_missing_sensitivity_table_refuses_the_plan(self, cfg, tiers,
                                                           coupling, cohorts):
         """Section 4.4 is part of the frozen design, so its absence is not optional.
