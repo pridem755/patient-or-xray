@@ -518,6 +518,7 @@ patient-or-xray/
 │   └── 08_posthoc_analyses.ipynb
 │
 ├── docs/posthoc_report.md
+├── docs/manuscript_reconciliation.md
 ├── prereg/analysis_plan.md
 ├── scripts/restamp_checkpoints.py
 ├── requirements-tested.txt
@@ -701,7 +702,7 @@ FNR is also threshold-dependent, making calibration and operating-point selectio
 
 A manuscript draft exists. The code runs end to end on synthetic data, and notebooks 01 to 04 have run in a Jupyter kernel from a clean install. The new analyses in notebooks 07 and 08 have not yet run on study data.
 
-`docs/posthoc_report.md` lists what remains, including where the draft and the code disagree. The largest gap for outside researchers is the missing image retrieval step.
+`docs/posthoc_report.md` lists what remains and how to run it; `docs/manuscript_reconciliation.md` lists where the draft and the code disagree. The largest gap for outside researchers is the missing image retrieval step.
 
 ---
 
