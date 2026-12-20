@@ -153,7 +153,7 @@ class TestViewTemperatures:
 class TestThreshold:
     def test_fixed_sensitivity_reaches_the_target(self):
         scores, truth = overconfident(n=5000)
-        threshold, achieved = select_threshold(scores, truth, target_sensitivity=0.90)
+        _, achieved = select_threshold(scores, truth, target_sensitivity=0.90)
         assert achieved >= 0.89
 
     def test_higher_target_lowers_the_threshold(self):
@@ -361,19 +361,19 @@ class TestThresholdUsesObservedScores:
         assert threshold == 0.22
         assert achieved == pytest.approx(0.9)
 
-    def test_unreachable_target_raises_with_the_achievable_value(self):
+    def test_full_sensitivity_is_reached_when_every_positive_outranks_the_negatives(self):
         scores = np.array([0.9, 0.9, 0.1])
         truth = np.array([1.0, 1.0, 0.0])
-        threshold, achieved = select_threshold(scores, truth, target_sensitivity=1.0)
+        _, achieved = select_threshold(scores, truth, target_sensitivity=1.0)
         assert achieved == 1.0
 
 
 class TestUncalibratableLabels:
     """A label can be usable for the study while being uncalibratable.
 
-    The AP-PA comparison needs positives; calibration needs negatives. Atelectasis at
-    A label may have 1,249 of the former and 29 of the latter, and its scores do not
-    separate the classes in the direction the outcomes imply - so the likelihood
+    The AP-PA comparison needs positives; calibration needs negatives. Atelectasis is
+    the motivating case, with 1,249 of the former against 29 of the latter. Where the
+    scores do not separate the classes in the direction the outcomes imply, the likelihood
     improves indefinitely by flattening toward the base rate and there is no minimum
     to find.
     """

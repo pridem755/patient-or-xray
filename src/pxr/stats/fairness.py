@@ -360,8 +360,8 @@ def within_view_gaps(
     That is a narrower claim than "not explained by acquisition". Projection is one
     observable feature of how an image was obtained; portable versus fixed equipment,
     patient positioning, exposure settings, supine versus erect, device presence and
-    the clinical acuity that drives all of them are unmeasured here and remain
-    plausible pathways. A within-view gap rules out the composition of AP and PA
+    clinical acuity, which may underlie several of these, are unmeasured here and
+    remain plausible pathways. A within-view gap rules out the composition of AP and PA
     films, not acquisition as a whole.
     """
     return [
@@ -1328,6 +1328,7 @@ def paired_arm_contrast(
     is_ref, is_exp = views == levels[0], views == levels[1]
 
     def gaps(order: np.ndarray | None) -> tuple[float, float]:
+        """Raw gap under each arm for one resample; ``None`` uses the observed sample."""
         ma = missed_a if order is None else missed_a[order]
         mb = missed_b if order is None else missed_b[order]
         ref = is_ref if order is None else is_ref[order]

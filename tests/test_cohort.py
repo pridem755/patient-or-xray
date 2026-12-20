@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 import yaml
@@ -29,7 +31,7 @@ def cfg():
 @pytest.fixture
 def cfg_mimic(tmp_path):
     """Config supplying MIMIC-IV patients.csv, which the CXR release lacks."""
-    data = yaml.safe_load(open(REAL, encoding="utf-8"))
+    data = yaml.safe_load(Path(REAL).read_text(encoding="utf-8"))
     data["sites"]["mimic-cxr"]["metadata_files"]["patients"] = "patients.csv"
     p = tmp_path / "cfg.yaml"
     p.write_text(yaml.safe_dump(data), encoding="utf-8")
@@ -104,7 +106,7 @@ class TestMIMIC:
 
     def test_unconfigured_patients_file_raises(self, tmp_path):
         """MIMIC-CXR carries no age or sex; without MIMIC-IV the build must stop."""
-        data = yaml.safe_load(open(REAL, encoding="utf-8"))
+        data = yaml.safe_load(Path(REAL).read_text(encoding="utf-8"))
         data["sites"]["mimic-cxr"]["metadata_files"]["patients"] = None
         p = tmp_path / "cfg.yaml"
         p.write_text(yaml.safe_dump(data), encoding="utf-8")
@@ -290,7 +292,7 @@ class TestNoFindingDerivation:
 class TestHarmonisationAndBins:
     def test_many_to_one_harmonisation_rejected(self, tmp_path):
         """Two source labels onto one target needs an explicit aggregation rule."""
-        data = yaml.safe_load(open(REAL, encoding="utf-8"))
+        data = yaml.safe_load(Path(REAL).read_text(encoding="utf-8"))
         data["sites"]["mimic-cxr"]["metadata_files"]["patients"] = "patients.csv"
         data["labels"]["harmonisation"]["chexpert14"] = {
             "Lung Opacity": "Consolidation", "Lung Lesion": "Consolidation",
@@ -306,7 +308,7 @@ class TestHarmonisationAndBins:
         """An eligible age with no bin would vanish from age-stratified analyses."""
         from pxr.config import ConfigError
 
-        data = yaml.safe_load(open(REAL, encoding="utf-8"))
+        data = yaml.safe_load(Path(REAL).read_text(encoding="utf-8"))
         data["demographics"]["age_bins"] = {"edges": [18, 40, 60], "labels": ["18-39", "40-59"]}
         p = tmp_path / "cfg.yaml"
         p.write_text(yaml.safe_dump(data), encoding="utf-8")

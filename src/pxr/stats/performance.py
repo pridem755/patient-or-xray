@@ -324,7 +324,8 @@ def view_contrasts(
                 raise PerformanceError(f"{label} {level}: an eligible patient has no decision")
             arms[level] = (y, p, c)
 
-        def value(metric, y, p, c):
+        def value(metric: str, y: np.ndarray, p: np.ndarray, c: np.ndarray) -> float:
+            """One view's metric from its labels, scores and binary calls."""
             if metric == "auroc":
                 return _auroc(y, p)
             if metric == "auprc":
