@@ -1,0 +1,39 @@
+# Study data and derived artifacts: MIMIC-CXR is credentialed and must not be committed
+*.parquet
+*.npy
+*.npz
+*.csv
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.dcm
+!tests/fixtures/*.csv
+!tests/fixtures/*.parquet
+
+# Model checkpoints and pipeline outputs
+*.pt
+*.pth
+*.ckpt
+*.pre-restamp
+models/
+outputs/
+logs/
+
+# Python build and environment files
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.env
+.env.*
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.DS_Store
