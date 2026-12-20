@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from pxr.config import Config
@@ -20,6 +21,8 @@ __all__ = [
     "apply_uncertain_policy",
     "build_cohort",
     "canonical_image_key",
+    "cohort_by_view",
+    "label_status_by_view",
     "load_site_metadata",
     "verify_manifest",
 ]
@@ -676,3 +679,151 @@ def build_cohort(
         audit=audit.reset_index(drop=True),
         warnings=build_warnings,
     )
+
+
+REPORTING_AGE_BANDS: tuple[int, ...] = (18, 40, 60, 80, 121)
+REPORTING_AGE_LABELS: tuple[str, ...] = ("18-39", "40-59", "60-79", "80+")
+
+
+def cohort_by_view(
+    cohort: pd.DataFrame,
+    labels: Iterable[str],
+    *,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    bands: tuple[int, ...] = REPORTING_AGE_BANDS,
+    band_labels: tuple[str, ...] = REPORTING_AGE_LABELS,
+) -> dict[str, pd.DataFrame]:
+    """Cohort characteristics by acquisition view, for the descriptive table.
+
+    Reads the built cohort and changes nothing. Age bands match the standardisation
+    bands; ages outside them are counted as ``unbanded``. Label counts use the
+    labels as saved, after the uncertain policy.
+
+    Returns
+    -------
+    dict
+        ``summary`` (one row per view and ``all``), ``joint`` (age band x sex x view
+        counts and within-view shares) and ``checks`` (uniqueness and missingness).
+    """
+    labels = list(labels)
+    frame = cohort.copy()
+    banded = pd.cut(frame["age"], list(bands), right=False, labels=list(band_labels))
+    frame["age_band"] = banded.astype("string").fillna("unbanded")
+    groups = [(level, frame[frame[view_col] == level]) for level in levels]
+    groups.append(("all", frame[frame[view_col].isin(levels)]))
+
+    rows = []
+    for name, part in groups:
+        age = part["age"]
+        row = {
+            "view": name, "n_patients": int(part["patient_id"].nunique()),
+            "n_images": len(part), "age_mean": age.mean(), "age_sd": age.std(),
+            "age_median": age.median(), "age_q1": age.quantile(0.25),
+            "age_q3": age.quantile(0.75), "age_missing": int(age.isna().sum()),
+            "female_share": float((part["sex"] == "Female").mean()) if len(part) else np.nan,
+            "sex_missing": int(part["sex"].isna().sum()),
+            "unbanded_age": int((part["age_band"] == "unbanded").sum()),
+        }
+        for label in labels:
+            values = part[label] if label in part.columns else pd.Series(dtype=float)
+            row[f"{label}_positive"] = int((values == 1).sum())
+            row[f"{label}_eligible"] = int(values.notna().sum())
+        rows.append(row)
+
+    in_levels = frame[frame[view_col].isin(levels)]
+    joint = (in_levels.groupby(["age_band", "sex", view_col], dropna=False, observed=True)
+             .size().rename("n").reset_index())
+    joint["share_within_view"] = joint["n"] / joint.groupby(view_col)["n"].transform("sum")
+    checks = pd.DataFrame([{
+        "rows": len(frame),
+        "duplicated_patient_id": int(frame["patient_id"].duplicated().sum()),
+        "duplicated_image_id": int(frame["image_id"].duplicated().sum())
+        if "image_id" in frame.columns else np.nan,
+        "views_outside_levels": int((~frame[view_col].isin(levels)).sum()),
+        "missing_age": int(frame["age"].isna().sum()),
+        "missing_sex": int(frame["sex"].isna().sum()),
+    }])
+    return {"summary": pd.DataFrame(rows), "joint": joint, "checks": checks}
+
+
+def label_status_by_view(
+    cohort: pd.DataFrame,
+    raw_labels: pd.DataFrame,
+    labels: Iterable[str],
+    *,
+    view_col: str = "view",
+    levels: tuple[str, str] = ("PA", "AP"),
+    policy: str = "nan",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Original label statuses by view, recovered from the raw MIMIC-CXR label file.
+
+    The saved cohort has already resolved uncertain labels, so it cannot tell an
+    uncertain mention from no mention. This joins the raw file on the cohort's
+    ``study_id`` (``subject/study``) and counts each status. Reporting only: the
+    cohort is not modified. ``checks`` records join cardinality, unmatched studies
+    and whether applying ``policy`` to the raw labels reproduces the cohort's.
+
+    Raises
+    ------
+    CohortBuildError
+        If the raw file repeats a study or lacks a column, so no join is defined.
+    """
+    labels = list(labels)
+    _require_columns(raw_labels, ["subject_id", "study_id", *labels], "mimic-cxr",
+                     "raw label file")
+    raw = raw_labels[["subject_id", "study_id", *labels]].copy()
+    raw["study_key"] = (pd.to_numeric(raw["subject_id"]).astype("Int64").astype(str) + "/"
+                        + pd.to_numeric(raw["study_id"]).astype("Int64").astype(str))
+    repeated = int(raw["study_key"].duplicated().sum())
+    if repeated:
+        raise CohortBuildError(f"raw label file repeats {repeated} study key(s)")
+    raw = raw.drop(columns=["subject_id", "study_id"]).set_index("study_key")
+    raw = raw.apply(pd.to_numeric, errors="coerce")
+
+    key = cohort["study_id"].astype(str)
+    joined = raw.reindex(key.to_numpy())
+    matched = joined.index.isin(raw.index)
+    resolved = apply_uncertain_policy(joined.reset_index(drop=True), labels, policy)
+
+    rows, check = [], {
+        "cohort_rows": len(cohort), "joined_rows": len(joined),
+        "cohort_size_preserved": len(joined) == len(cohort),
+        "duplicated_cohort_study_id": int(key.duplicated().sum()),
+        "unmatched_studies": int((~matched).sum()), "raw_studies": len(raw),
+        "policy": policy,
+    }
+    views = cohort[view_col].to_numpy()
+    for label in labels:
+        values = joined[label].to_numpy(dtype=float)
+        if label in cohort.columns:
+            saved = cohort[label].to_numpy(dtype=float)
+            recovered = resolved[label].to_numpy(dtype=float)
+            same = (saved == recovered) | (np.isnan(saved) & np.isnan(recovered))
+            check[f"{label}_mismatches"] = int((~same[matched]).sum())
+        for level in levels:
+            in_view = views == level
+            v, m = values[in_view], matched[in_view]
+            counts = {
+                "positive": int((v == 1).sum()), "negative": int((v == 0).sum()),
+                "uncertain": int((v == -1).sum()),
+                "unmentioned": int((np.isnan(v) & m).sum()), "unmatched": int((~m).sum()),
+            }
+            other = int(m.sum()) - sum(counts[k] for k in
+                                       ("positive", "negative", "uncertain", "unmentioned"))
+            eligible = counts["positive"] + counts["negative"]
+            total = int(in_view.sum())
+            rows.append({
+                "label": label, "view": level, "n": total, **counts, "other_values": other,
+                "eligible": eligible,
+                "eligible_share": eligible / total if total else np.nan,
+                "uncertain_share": counts["uncertain"] / total if total else np.nan,
+                "unmentioned_share": counts["unmentioned"] / total if total else np.nan,
+                "positive_share_of_eligible": counts["positive"] / eligible
+                if eligible else np.nan,
+            })
+    checks = pd.DataFrame([check])
+    checks["consistent_with_cohort"] = bool(
+        check["cohort_size_preserved"] and not check["unmatched_studies"]
+        and all(check.get(f"{label}_mismatches", 0) == 0 for label in labels))
+    return pd.DataFrame(rows), checks
