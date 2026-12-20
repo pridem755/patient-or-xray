@@ -54,6 +54,8 @@ def write_config(root: Path, **posthoc) -> None:
     data["paths"]["drive_root"] = (root / "drive").as_posix()
     data["analysis"]["bootstrap"]["replicates"] = 100
     data["posthoc"]["auroc_bootstrap_replicates"] = 100
+    data["posthoc"].update(contrast_bootstrap_replicates=150, power_stability_seeds=3,
+                           power_stability_replicates=1000)
     data["posthoc"].update(posthoc)
     (root / "config").mkdir(parents=True, exist_ok=True)
     (root / "config" / "study_config.yaml").write_text(
@@ -234,6 +236,95 @@ class TestTheChainRuns:
     def test_no_notebook_writes_into_the_analysis_directory(self, tree):
         names = [p.name for p in outputs(tree, "analysis").iterdir()]
         assert len(names) == 1 and names[0].startswith("label_tiers_")
+
+
+class TestSupplementaryOutputs:
+    """New supplementary outputs exist, keep their populations apart and leave the primary alone."""
+
+    def test_the_primary_columns_reproduce_the_original_run(self, tree):
+        comparison = pd.read_csv(outputs(tree, "posthoc") / "numerical_comparison.csv") \
+            if (outputs(tree, "posthoc") / "numerical_comparison.csv").exists() else None
+        gaps = table(tree, "acquisition_gaps")
+        assert (gaps.raw_wald_ci_low == gaps.raw_ci_low).all()
+        assert (gaps.raw_ci_method == "wald_unpooled").all()
+        assert comparison is None or comparison.match.all()
+
+    def test_bootstrap_raw_interval_is_tied_to_its_own_population(self, tree):
+        gaps = table(tree, "acquisition_gaps")
+        assert "raw_bootstrap_ci_low" not in gaps
+        assert {"raw_complete_bootstrap_ci_low", "gap_raw_complete",
+                "raw_populations_identical", "std_ci_population"} <= set(gaps)
+        identical = gaps.raw_populations_identical.astype(bool)
+        assert ((gaps.n_PA_complete <= gaps.n_PA) & (gaps.n_AP_complete <= gaps.n_AP)).all()
+        assert (identical == ((gaps.n_PA == gaps.n_PA_complete)
+                              & (gaps.n_AP == gaps.n_AP_complete))).all()
+
+    def test_standardised_arm_rates_difference_is_the_standardised_gap(self, tree):
+        gaps = table(tree, "acquisition_gaps")
+        assert np.allclose(gaps.fnr_std_AP - gaps.fnr_std_PA, gaps.gap_standardised,
+                           rtol=0, atol=1e-12)
+
+    def test_descriptive_labels_carry_no_p_value(self, tree):
+        rows = table(tree, "descriptive_gaps")
+        assert set(rows.label) == {"Pneumothorax"}
+        assert "p_value" not in rows and "p_adjusted" not in rows
+        assert "Pneumothorax" not in set(table(tree, "acquisition_gaps").label)
+
+    def test_bonferroni_lane_is_wider_and_separate(self, tree):
+        rows = table(tree, "multiplicity_sensitivity").set_index("label")
+        gaps = table(tree, "acquisition_gaps").set_index("label").loc[rows.index]
+        assert (rows.ci_level > 0.95).all()
+        assert (rows.raw_wald_ci_low <= gaps.raw_ci_low + 1e-12).all()
+        assert (rows.status == "supplementary post hoc").all()
+
+    def test_aggregate_counts_rebuild_the_standardised_population(self, tree):
+        counts = table(tree, "aggregate_counts_by_cell")
+        gaps = table(tree, "acquisition_gaps").set_index("label")
+        edema = counts[counts.label == "Edema"].groupby("view").n_positive.sum()
+        assert edema["AP"] == gaps.loc["Edema", "n_AP_complete"]
+
+    def test_arm_contrast_and_view_contrasts(self, tree):
+        contrast = table(tree, "calibration_arm_contrast")
+        assert (contrast.first_arm == "global").all() and len(contrast)
+        # CSV serialisation can move the last bit, so equality is checked to 1e-12
+        assert np.allclose(contrast.delta_signed, contrast.gap_second - contrast.gap_first,
+                           rtol=0, atol=1e-12)
+        view = table(tree, "view_contrasts")
+        assert set(view.metric) == {"auroc", "auprc", "fpr"}
+        assert (view.status == "secondary").all()
+
+    def test_threshold_tables_carry_magnitude_and_view_rates(self, tree):
+        rows = table(tree, "threshold_sensitivity")
+        assert {"magnitude_change", "magnitude_ci_low", "magnitude_ci_high"} <= set(rows)
+        rates = table(tree, "threshold_view_metrics")
+        assert set(rates.target_sensitivity) == {0.85, 0.9, 0.95}
+        assert {"sensitivity", "specificity", "fnr", "fpr"} <= set(rates)
+
+    def test_power_and_fold_summaries(self, tree):
+        power = table(tree, "power_stability")
+        assert (power.seeds == 3).all() and "tier" in power
+        folds = table(tree, "fold_summary")
+        assert set(folds.fold) == set(range(5)) and "threshold" in folds
+
+    def test_cohort_tables_and_missing_label_file_is_reported(self, tree):
+        checks = table(tree, "label_status_checks", "cohort")
+        assert checks.status.iloc[0] == "not found"
+        summary = table(tree, "cohort_by_view_summary", "cohort").set_index("view")
+        assert summary.loc["all", "n_patients"] == N
+
+    def test_publication_outputs_and_manifest(self, tree):
+        cfg = config(tree)
+        posthoc = outputs(tree, "posthoc")
+        for stem in ("figure_2_gaps", "figure_3_magnitude",
+                     "figure_4_sensitivity_specificity"):
+            assert (posthoc / f"{stem}_{cfg.analysis_hash}.png").stat().st_size > 0
+        primary = [label for label, spec in SPEC.items() if spec[2] == "primary"]
+        assert sorted(table(tree, "table_2_primary").disease) == sorted(primary)
+        manifest = json.loads((posthoc / f"reproducibility_manifest_{cfg.analysis_hash}.json")
+                              .read_text(encoding="utf-8"))
+        assert manifest["hashes"]["analysis"] == cfg.analysis_hash
+        assert manifest["supplementary_settings"]["power_stability_seeds"] == 3
+        assert all(row["sha256"] for row in manifest["outputs"])
 
 
 class TestSensitivityTableObeysTheHierarchy:

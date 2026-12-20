@@ -265,3 +265,8 @@ posthoc:
     analysis: null
   # The five diseases as named in the manuscript, for the Holm family check only.
   manuscript_primary_labels: [Atelectasis, Cardiomegaly, Edema, Pleural Effusion, Pneumonia]
+  # Supplementary reporting only; outside every scoped hash and fingerprinted in the manifest.
+  contrast_bootstrap_replicates: 2000
+  power_stability_seeds: 50
+  power_stability_replicates: 20000
+  small_cell_threshold: 10
