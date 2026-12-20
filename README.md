@@ -104,7 +104,7 @@ Run them in order from a fresh kernel. Notebook numbers 01, 07 and 10 are unused
 | Notebook | Purpose | Main outputs |
 | -------- | ------- | ------------ |
 | `01_build_cohorts` | Build and validate the cohort | `data/cohorts/cohort_*`, `flow_*`, `audit_*` |
-| `02_power_gate` | Assign analysis tiers | `outputs/analysis/label_tiers_*`, `tier_sensitivity_*` |
+| `02_power_gate` | Assign analysis tiers | `outputs/analysis/cell_power_*`, `label_tiers_*`, `acquisition_coupling_*`, `tier_sensitivity_*` |
 | `03_freeze_prereg` | Freeze the config, assign folds, render the plan | `data/splits/folds_*`, `fingerprints_*`, `outputs/analysis/study_config_*`, `analysis_plan_*` |
 | `04_cache_images` | Pack the image cache | `data/image_cache/mimic-cxr/` |
 | `05_train` | Train and score held-out folds | `models/*.pt`, `outputs/scores/oof_*` |
@@ -116,13 +116,15 @@ Hash-stamped names mean a table from an older configuration is never mistaken fo
 
 ### Reproducing the manuscript
 
-The manuscript's numbers have not yet been checked against saved artifacts in this repository's current state; `docs/posthoc_report.md` records what has and has not been verified. Saved artifacts come from credentialed data and are not distributed with this repository, and no public route to them exists yet.
+The study artifacts are derived from credentialed MIMIC-CXR data and are not distributed with this repository. With access to them, the manuscript's tables are regenerated without retraining:
 
-With access to them, and without retraining:
+1. Use a GPU runtime, since notebook 08 re-scores a sample of patients from each checkpoint.
+2. Read the hashes in the filenames under `outputs/scores/`, and set `posthoc.source_hashes` if they differ from the current ones.
+3. Confirm `data/metadata/mimic-cxr-2.0.0-chexpert.csv` is present; notebook 08 reads it for the label-status table.
+4. Run notebook 07, then notebook 08. Do not rerun notebooks 01 to 06. Both write only to `outputs/posthoc/`; rename that folder first to keep an earlier run.
+5. Accept the run only if `numerical_comparison.csv` matches on every row, `primary_decision_flips_*` sums to zero, `rescore_check_*` stays within `posthoc.rescore_tolerance`, notebook 08's digest check passes and `label_status_checks_*` reports `consistent_with_cohort`. Investigate any mismatch before reading the results.
 
-1. Read the hashes in the filenames under `outputs/scores/`, and set `posthoc.source_hashes` if they differ from the current ones.
-2. Run notebook 07, then notebook 08.
-3. Check `outputs/posthoc/numerical_comparison.csv` and `primary_decision_flips_*`. Any mismatch must be investigated.
+The rescoring tolerance allows for half-precision inference on GPU, which is not bit-reproducible. It confirms that saved scores come from the checkpoints; it does not govern decisions. Every analysed decision comes from the saved scores, and notebook 08 compares rebuilt decisions with the saved ones at zero tolerance.
 
 | Manuscript item | Source | Written by | Columns |
 | --------------- | ------ | ---------- | ------- |
@@ -132,9 +134,9 @@ With access to them, and without retraining:
 | Tables 5, 6, 7 | `config/study_config.yaml` | Not generated | `model`, `analysis` |
 | Table 8 | `outputs/posthoc/acquisition_gaps_*` | 07 | `fnr_PA`, `fnr_AP`, `gap_raw`, `raw_ci_*`, `gap_standardised`, `magnitude_change`, `magnitude_ci_*` |
 | Holm p-values and verdicts | `acquisition_gaps_*` | 07 | `p_adjusted`, `verdict`, `within_margin`, `reading` |
-| Figure 2 | Displayed by notebook 07 cell 13 | 07 | Not saved to a file |
+| Figure 2 | `outputs/posthoc/figure_2_gaps_*.png`; also displayed by notebook 07 cell 13 | 08 | Raw (Wald) and standardised (bootstrap) gaps with intervals |
 | No Finding | `acquisition_gaps_*` | 07 | Row with `tier` of `exploratory` |
-| Macro-AUROC | Not traced | None | No exported output holds this figure |
+| Macro-AUROC | `outputs/posthoc/model_discrimination_*` | 08 | Pooled out-of-fold and fold-mean definitions; the manuscript's 0.8307 is not yet matched to either |
 
 `raw_ci_*` is a Wald interval from `two_proportion_test`. Bootstrap intervals use `splits.seed`, recorded as `bootstrap_seed`. Saved bootstrap intervals reproduce only from the same rows in the same order, so do not re-sort `decisions_*`.
 
@@ -517,8 +519,6 @@ patient-or-xray/
 │   ├── 07_primary_analysis.ipynb
 │   └── 08_posthoc_analyses.ipynb
 │
-├── docs/posthoc_report.md
-├── docs/manuscript_reconciliation.md
 ├── prereg/analysis_plan.md
 ├── scripts/restamp_checkpoints.py
 ├── requirements-tested.txt
@@ -595,15 +595,15 @@ A downstream artifact should never be reused when its required upstream provenan
 
 The repository includes a substantial automated regression suite covering both conventional software behavior and research-specific invariants.
 
-At the latest QA checkpoint:
+Current test results:
 
 ```text
-953 passed
+1,020 passed
 5 skipped
 ruff clean
 ```
 
-The five skipped tests are explicitly marked illustrative doctests rather than silently missing executable coverage.
+The five skipped tests are docstring examples marked `# doctest: +SKIP` because they need real metadata or a built cohort (`verify_manifest`, `build_cohort`, `validate_primary_cohort`, `assign_folds`, `fold_membership`). Each of those functions has its own executing unit tests.
 
 CI runs the same checks on every push with synthetic fixtures, so it needs no patient data, Drive credentials or GPU.
 
@@ -640,7 +640,7 @@ Configuration hashes, realized split fingerprints, checkpoint metadata, artifact
 
 ## Current Regeneration State
 
-The manuscript reports results from notebooks already run, with artifacts saved in the study's private Drive. Those artifacts have not yet been checked against the current code.
+The manuscript reports results from notebooks already run, with artifacts saved in the study's private Drive. Notebooks 07 and 08 regenerate the reported tables from those artifacts and compare them with the original estimates.
 
 Existing trained models do **not automatically require GPU retraining**. Notebooks 07 and 08 test the real checkpoints at runtime. If a checkpoint fails its provenance assertions, it must not be reused.
 
@@ -700,9 +700,9 @@ FNR is also threshold-dependent, making calibration and operating-point selectio
 
 ## Project Status
 
-A manuscript draft exists. The code runs end to end on synthetic data, and notebooks 01 to 04 have run in a Jupyter kernel from a clean install. The new analyses in notebooks 07 and 08 have not yet run on study data.
+A manuscript is in preparation. The final tables, figures and supplementary outputs are produced by notebooks 07 and 08 from the saved study artifacts, as described under *Reproducing the manuscript*.
 
-`docs/posthoc_report.md` lists what remains and how to run it; `docs/manuscript_reconciliation.md` lists where the draft and the code disagree. The largest gap for outside researchers is the missing image retrieval step.
+The main limitation for outside researchers is that the image selection step is not included (see *Known gap*).
 
 ---
 
