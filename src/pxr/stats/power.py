@@ -22,6 +22,7 @@ __all__ = [
     "simulate_power",
     "closed_form_power",
     "minimum_detectable_effect",
+    "mde_seed_stability",
     "cell_positive_counts",
     "evaluate_cells",
     "apply_coarsening_ladder",
@@ -287,6 +288,70 @@ def minimum_detectable_effect(
 
 
 # --- Cell enumeration and evaluation ---
+
+
+def mde_seed_stability(
+    cells: pd.DataFrame,
+    *,
+    meaningful_effect: float,
+    seeds: list[int] | range,
+    baseline: float = 0.30,
+    alpha: float = 0.05,
+    target_power: float = 0.80,
+    replicates: int = 20000,
+    tolerance: float = 0.002,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """How often each label's simulated MDE clears ``meaningful_effect`` across seeds.
+
+    Descriptive only: it reports how sensitive a tier is to Monte Carlo error and
+    changes no tier. Each label and seed gets its own generator, so a label's result
+    does not depend on which other labels are evaluated, unlike the shared generator
+    behind the headline tiers. ``cells`` needs ``label``, ``n_a`` and ``n_b``.
+
+    Returns
+    -------
+    (per_seed, summary)
+        ``per_seed`` has one row per label and seed. ``summary`` gives the share of
+        seeds with an MDE at or below ``meaningful_effect``, the MDE quantiles, and
+        the bisection resolution, since MDEs closer than it are indistinguishable.
+    """
+    missing = {"label", "n_a", "n_b"} - set(cells.columns)
+    if missing:
+        raise PowerError(f"cells lacks column(s) {sorted(missing)}")
+    seeds = list(seeds)
+    if not seeds:
+        raise PowerError("at least one seed is required")
+    rows = []
+    for cell in cells.itertuples(index=False):
+        for seed in seeds:
+            mde = minimum_detectable_effect(
+                int(cell.n_a), int(cell.n_b), baseline=baseline, alpha=alpha,
+                target_power=target_power, replicates=replicates,
+                rng=np.random.default_rng(seed), tolerance=tolerance)
+            rows.append({"label": cell.label, "seed": seed, "n_a": int(cell.n_a),
+                         "n_b": int(cell.n_b), "mde": mde,
+                         "clears_meaningful_effect": bool(mde <= meaningful_effect)})
+    per_seed = pd.DataFrame(rows)
+    grouped = per_seed.groupby("label", sort=False)
+    summary = pd.DataFrame({
+        "n_a": grouped.n_a.first(), "n_b": grouped.n_b.first(),
+        "seeds": grouped.size(),
+        "share_clearing": grouped.clears_meaningful_effect.mean(),
+        "mde_min": grouped.mde.min(), "mde_median": grouped.mde.median(),
+        "mde_max": grouped.mde.max(),
+    }).reset_index()
+    for name, sign in (("up", 1.0), ("down", -1.0)):
+        summary[f"closed_form_power_{name}"] = [
+            closed_form_power(int(r.n_a), int(r.n_b), baseline,
+                              baseline + sign * meaningful_effect, alpha=alpha)
+            for r in summary.itertuples(index=False)]
+    summary["closed_form_power_worse_direction"] = summary[
+        ["closed_form_power_up", "closed_form_power_down"]].min(axis=1)
+    summary["meaningful_effect"] = meaningful_effect
+    summary["replicates"] = replicates
+    summary["bisection_tolerance"] = tolerance
+    summary["status"] = "descriptive; tiers unchanged"
+    return per_seed, summary
 
 
 def cell_positive_counts(

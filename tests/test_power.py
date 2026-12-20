@@ -529,3 +529,51 @@ class TestSupplementaryAgeGroup:
 
         banded = add_age_group(pd.DataFrame({"age": [64.0, 65.0]}), 65)
         assert list(banded.age_group) == ["<65", ">=65"]
+
+class TestMdeSeedStability:
+    def _cells(self):
+        return pd.DataFrame({"label": ["big", "small"], "n_a": [3000, 300],
+                             "n_b": [3000, 300]})
+
+    def test_one_row_per_label_and_seed(self):
+        from pxr.stats.power import mde_seed_stability
+
+        per_seed, summary = mde_seed_stability(self._cells(), meaningful_effect=0.06,
+                                               seeds=range(3), replicates=500)
+        assert len(per_seed) == 6 and list(summary.label) == ["big", "small"]
+        assert (summary.seeds == 3).all()
+
+    def test_a_large_cell_always_clears_and_a_small_one_never(self):
+        from pxr.stats.power import mde_seed_stability
+
+        _, summary = mde_seed_stability(self._cells(), meaningful_effect=0.06,
+                                        seeds=range(4), replicates=1000)
+        summary = summary.set_index("label")
+        assert summary.loc["big", "share_clearing"] == 1.0
+        assert summary.loc["small", "share_clearing"] == 0.0
+        assert summary.loc["big", "closed_form_power_worse_direction"] > 0.8
+
+    def test_a_seed_reproduces_the_direct_call(self):
+        from pxr.stats.power import mde_seed_stability, minimum_detectable_effect
+
+        per_seed, _ = mde_seed_stability(self._cells().iloc[:1], meaningful_effect=0.06,
+                                         seeds=[7], replicates=500)
+        direct = minimum_detectable_effect(3000, 3000, replicates=500,
+                                           rng=np.random.default_rng(7))
+        assert per_seed.mde.iloc[0] == direct
+
+    def test_a_label_does_not_depend_on_its_neighbours(self):
+        from pxr.stats.power import mde_seed_stability
+
+        alone, _ = mde_seed_stability(self._cells().iloc[1:], meaningful_effect=0.06,
+                                      seeds=[1, 2], replicates=500)
+        both, _ = mde_seed_stability(self._cells(), meaningful_effect=0.06,
+                                     seeds=[1, 2], replicates=500)
+        assert list(alone.mde) == list(both[both.label == "small"].mde)
+
+    def test_missing_columns_are_refused(self):
+        from pxr.stats.power import PowerError, mde_seed_stability
+
+        with pytest.raises(PowerError):
+            mde_seed_stability(pd.DataFrame({"label": ["x"]}), meaningful_effect=0.06,
+                               seeds=[1])
