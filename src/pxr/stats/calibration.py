@@ -725,5 +725,8 @@ def calibration_report(
                 row[f"brier_{view}"] = brier_score(*in_view)
                 row[f"slope_{view}"], row[f"intercept_{view}"] = (
                     calibration_slope_intercept(*in_view))
+                row[f"nll_{view}"] = negative_log_likelihood(*in_view)
+                row[f"n_labelled_{view}"] = int((~np.isnan(in_view[1])).sum())
+            row["by_view_scores"] = "calibrated" if calibrated is not None else "raw"
         rows.append(row)
     return pd.DataFrame(rows)

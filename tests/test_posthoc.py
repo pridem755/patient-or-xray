@@ -246,6 +246,20 @@ class TestCalibrationByView:
             assert {f"ece_{view}", f"brier_{view}", f"slope_{view}",
                     f"intercept_{view}"} <= set(row)
 
+    def test_the_report_carries_nll_per_view(self):
+        from pxr.stats.calibration import negative_log_likelihood
+
+        frame = decisions()
+        frame[f"{LABEL}_calibrated"] = frame[f"{LABEL}_score"].to_numpy()
+        row = calibration_report(frame, [LABEL]).to_dict("records")[0]
+        for view in ("AP", "PA"):
+            part = frame[frame.view == view]
+            expected = negative_log_likelihood(part[f"{LABEL}_calibrated"].to_numpy(float),
+                                               part[f"{LABEL}_true"].to_numpy(float))
+            assert row[f"nll_{view}"] == pytest.approx(expected)
+            assert row[f"n_labelled_{view}"] == part[f"{LABEL}_true"].notna().sum()
+        assert row["by_view_scores"] == "calibrated"
+
 
 class TestProvenanceGuards:
     def test_existing_files_are_refused_before_anything_is_written(self, tmp_path):
