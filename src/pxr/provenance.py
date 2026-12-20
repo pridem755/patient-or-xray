@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import shutil
+import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from fnmatch import fnmatch
@@ -31,6 +33,9 @@ __all__ = [
     "require_tested",
     "compare_estimates",
     "run_environment",
+    "settings_fingerprint",
+    "git_commit",
+    "reproducibility_manifest",
 ]
 
 RECORDED_PACKAGES: tuple[str, ...] = (
@@ -57,6 +62,86 @@ def run_environment(
             record[package] = "not installed"
     record.update({name: str(value) for name, value in settings.items()})
     return pd.DataFrame({"item": list(record), "value": list(record.values())})
+
+
+def settings_fingerprint(settings: Mapping[str, object], length: int = 12) -> str:
+    """SHA-256 of the canonical JSON of ``settings``, as the config hashes are computed.
+
+    Fingerprints settings that sit outside every scoped hash, such as the post hoc
+    block, so a change to them is recorded without moving ``analysis_hash``.
+    """
+    canonical = json.dumps(settings, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:length]
+
+
+def git_commit(repo: str | Path = ".") -> dict[str, object]:
+    """HEAD commit of ``repo`` and whether tracked files differ from it.
+
+    Returns ``"unavailable"`` rather than raising where git or the repository is
+    absent, so a manifest records the gap instead of failing.
+    """
+    def run(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                              text=True, check=True, timeout=30).stdout.strip()
+
+    try:
+        commit = run("rev-parse", "HEAD")
+        dirty = bool(run("status", "--porcelain", "--untracked-files=no"))
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": "unavailable", "tracked_changes": "unknown"}
+    return {"commit": commit, "tracked_changes": dirty}
+
+
+def reproducibility_manifest(
+    *,
+    hashes: Mapping[str, str],
+    source_hashes: Mapping[str, object],
+    supplementary_settings: Mapping[str, object],
+    seeds: Mapping[str, object],
+    statistical_parameters: Mapping[str, object],
+    inputs: pd.DataFrame,
+    outputs: pd.DataFrame,
+    output_status: Mapping[str, str],
+    environment: pd.DataFrame,
+    repo: str | Path = ".",
+    split_fingerprints: Mapping[str, str] | None = None,
+) -> dict:
+    """Everything needed to say which code, settings and artifacts produced the outputs.
+
+    ``inputs`` and ``outputs`` are :func:`file_manifest` tables, so every file
+    carries its SHA-256. ``output_status`` names each output's state, such as
+    ``executed`` or ``implemented, not executed on study data``. The result is plain
+    JSON-serialisable data; writing it is left to the caller.
+
+    Raises
+    ------
+    ProvenanceError
+        If a listed input is missing, since a manifest must not describe an
+        artifact that was not there.
+    """
+    missing = inputs.loc[inputs["status"] != "found", "pattern"].tolist() \
+        if len(inputs) else []
+    if missing:
+        raise ProvenanceError(f"manifest inputs not found: {missing}")
+
+    def records(table: pd.DataFrame) -> list[dict]:
+        return json.loads(table.to_json(orient="records")) if len(table) else []
+
+    return {
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "repository": git_commit(repo),
+        "hashes": dict(hashes),
+        "source_hashes": dict(source_hashes),
+        "split_fingerprints": dict(split_fingerprints or {}),
+        "supplementary_settings": dict(supplementary_settings),
+        "supplementary_settings_fingerprint": settings_fingerprint(supplementary_settings),
+        "seeds": dict(seeds),
+        "statistical_parameters": dict(statistical_parameters),
+        "environment": dict(zip(environment["item"], environment["value"], strict=True)),
+        "inputs": records(inputs),
+        "outputs": records(outputs),
+        "output_status": dict(output_status),
+    }
 
 
 def _sha256(path: Path, chunk: int = 1 << 20) -> str:

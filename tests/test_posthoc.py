@@ -697,3 +697,57 @@ class TestAtomicWrite:
         with pytest.raises(OSError, match="disk full"):
             atomic_write(target, dies)
         assert list(tmp_path.iterdir()) == []
+
+
+class TestReproducibilityManifest:
+    def _inputs(self, tmp_path):
+        (tmp_path / "a.csv").write_text("x\n1\n")
+        return file_manifest(tmp_path, ["a.csv"])
+
+    def _manifest(self, tmp_path, **overrides):
+        from pxr.provenance import reproducibility_manifest, run_environment
+
+        kwargs = dict(
+            hashes={"analysis": "abc"}, source_hashes={"analysis": "abc"},
+            supplementary_settings={"sensitivity_targets": [0.85, 0.9, 0.95]},
+            seeds={"bootstrap": 42}, statistical_parameters={"alpha": 0.05},
+            inputs=self._inputs(tmp_path), outputs=self._inputs(tmp_path),
+            output_status={"a.csv": "implemented, not executed on study data"},
+            environment=run_environment(packages=()), repo=tmp_path,
+        )
+        kwargs.update(overrides)
+        return reproducibility_manifest(**kwargs)
+
+    def test_is_json_serialisable_and_carries_digests(self, tmp_path):
+        manifest = self._manifest(tmp_path)
+        text = json.dumps(manifest)
+        assert manifest["inputs"][0]["sha256"] == file_manifest(tmp_path, ["a.csv"]).sha256[0]
+        assert "python" in manifest["environment"] and json.loads(text)["seeds"]["bootstrap"]
+
+    def test_a_missing_input_is_refused(self, tmp_path):
+        with pytest.raises(ProvenanceError, match="not found"):
+            self._manifest(tmp_path, inputs=file_manifest(tmp_path, ["absent.csv"]))
+
+    def test_no_repository_is_recorded_not_raised(self, tmp_path):
+        assert self._manifest(tmp_path)["repository"]["commit"] == "unavailable"
+
+    def test_this_repository_reports_a_commit(self):
+        from pxr.provenance import git_commit
+
+        commit = git_commit(Path(__file__).resolve().parents[1])["commit"]
+        assert commit == "unavailable" or re.fullmatch(r"[0-9a-f]{40}", commit)
+
+    def test_supplementary_fingerprint_tracks_its_settings(self, tmp_path):
+        from pxr.provenance import settings_fingerprint
+
+        a = self._manifest(tmp_path)["supplementary_settings_fingerprint"]
+        b = self._manifest(tmp_path, supplementary_settings={"sensitivity_targets": [0.9]})
+        assert a != b["supplementary_settings_fingerprint"]
+        assert settings_fingerprint({"x": 1, "y": 2}) == settings_fingerprint({"y": 2, "x": 1})
+
+    def test_posthoc_settings_leave_the_analysis_hash_alone(self):
+        data = load_config(Path(__file__).resolve().parents[1]
+                           / "config" / "study_config.yaml").data
+        before = compute_scoped_hash(data, "analysis")
+        changed = {**data, "posthoc": {**data.get("posthoc", {}), "new": 1}}
+        assert compute_scoped_hash(changed, "analysis") == before
